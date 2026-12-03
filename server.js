@@ -104,9 +104,10 @@ async function ensureDbConnected() {
   }
   try {
     connectingPromise = mongoose.connect(MONGO_URI, {
-      serverSelectionTimeoutMS: 5000,
-      connectTimeoutMS: 6000,
-      socketTimeoutMS: 20000
+      serverSelectionTimeoutMS: 7000,
+      connectTimeoutMS: 7000,
+      socketTimeoutMS: 25000,
+      maxPoolSize: 5
     });
     await connectingPromise;
     mongoConnected = true;
@@ -131,7 +132,7 @@ app.use(async (req, res, next) => {
     try {
       await Promise.race([
         ensureDbConnected(),
-        new Promise(r => setTimeout(r, 5500))
+        new Promise(r => setTimeout(r, 7200))
       ]);
     } catch (_) {}
   }
@@ -193,6 +194,12 @@ app.get('/api/data', async (req, res) => {
       if (doc && doc.content) {
         return res.json(doc.content);
       }
+    }
+    if (!mongoConnected && process.env.VERCEL) {
+      return res.status(503).json({
+        error: 'No se pudo conectar temporalmente a MongoDB Atlas en Vercel.',
+        lastMongoError
+      });
     }
     const localData = loadLocalDb();
     if (localData) {

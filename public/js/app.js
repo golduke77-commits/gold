@@ -410,7 +410,9 @@ class NexusApp {
     };
 
     const matchesTok = (tok) => {
-      if (name.includes(tok) || sku.includes(tok) || id.includes(tok) || barcode.includes(tok) || category.includes(tok) || supplier.includes(tok)) {
+      const isPureNumeric = /^\d+$/.test(tok);
+      const allowIdMatch = !isPureNumeric || !sku;
+      if (name.includes(tok) || sku.includes(tok) || (allowIdMatch && id.includes(tok)) || barcode.includes(tok) || category.includes(tok) || supplier.includes(tok)) {
         return true;
       }
       const stem = stemToken(tok);
@@ -452,6 +454,14 @@ class NexusApp {
         this.renderAllTables();
         this.setupKeyboardShortcuts();
         this.setupRealtimeSync();
+        if (this._needsImmediateRecoverySync) {
+          this._needsImmediateRecoverySync = false;
+          this.savePersistence().then(ok => {
+            if (ok) {
+              this.showToast('✅ Se sincronizaron automáticamente cambios locales pendientes con la nube.', 'success');
+            }
+          });
+        }
         this.attachGlobalNumberMasks();
         this.initAiCopilot();
 
@@ -754,20 +764,304 @@ class NexusApp {
     this.normalizeSupplierCreditCodes();
   }
 
+  async fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const fetchOpts = controller ? Object.assign({}, options, { signal: controller.signal }) : options;
+      return await fetch(url, fetchOpts);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  hasPendingLocalSync() {
+    if (this._hasPendingLocalSync) return true;
+    try {
+      const raw = localStorage.getItem('nexus_pos_pending_sync');
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed && parsed.pending);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  setPendingLocalSync(pending, errorMsg = '', showBanner = false) {
+    this._hasPendingLocalSync = Boolean(pending);
+    this._lastSyncError = errorMsg || '';
+    try {
+      if (pending) {
+        let prevSince = new Date().toISOString();
+        let prevShowBanner = false;
+        try {
+          const prevRaw = localStorage.getItem('nexus_pos_pending_sync');
+          if (prevRaw) {
+            const prevParsed = JSON.parse(prevRaw);
+            if (prevParsed && prevParsed.since) prevSince = prevParsed.since;
+            if (prevParsed && prevParsed.showBanner) prevShowBanner = true;
+          }
+        } catch (_) {}
+        localStorage.setItem('nexus_pos_pending_sync', JSON.stringify({
+          pending: true,
+          since: prevSince,
+          lastError: this._lastSyncError,
+          showBanner: Boolean(showBanner || prevShowBanner)
+        }));
+      } else {
+        localStorage.removeItem('nexus_pos_pending_sync');
+      }
+    } catch (_) {}
+    this.renderSyncStatusBanner(showBanner);
+  }
+
+  renderSyncStatusBanner(forceShow = false) {
+    if (typeof document === 'undefined' || !document.body) return;
+    let pending = Boolean(this._hasPendingLocalSync);
+    let storedShowBanner = false;
+    let errorMsg = this._lastSyncError || '';
+    try {
+      const raw = localStorage.getItem('nexus_pos_pending_sync');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.pending) {
+          pending = true;
+          storedShowBanner = Boolean(parsed.showBanner);
+          if (!errorMsg && parsed.lastError) errorMsg = parsed.lastError;
+        }
+      }
+    } catch (_) {}
+
+    const existing = document.getElementById('nexus-sync-alert-banner');
+    if (!pending || (!forceShow && !storedShowBanner)) {
+      if (existing) existing.remove();
+      return;
+    }
+
+    const banner = existing || document.createElement('div');
+    banner.id = 'nexus-sync-alert-banner';
+    banner.setAttribute('style', 'position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:9999; max-width:92vw; background:#991B1B; color:#FFFFFF; border:2px solid #FCA5A5; border-radius:10px; padding:10px 16px; box-shadow:0 10px 30px rgba(0,0,0,0.45); display:flex; align-items:center; gap:12px; flex-wrap:wrap; font-size:0.85rem;');
+    const safeErr = errorMsg ? ` (${this.escapeHtml(String(errorMsg).slice(0, 90))})` : '';
+    banner.innerHTML = `
+      <span style="font-weight:700; line-height:1.35;">⚠️ Cambios guardados SOLO localmente (sin confirmar en la nube). No recargues sin sincronizar.${safeErr}</span>
+      <button type="button" onclick="app.retryPendingSyncNow()" style="background:#FEF2F2; color:#991B1B; border:none; border-radius:6px; padding:6px 12px; font-weight:800; font-size:0.8rem; cursor:pointer; white-space:nowrap;">🔄 Reintentar sincronización</button>
+    `;
+    if (!existing) document.body.appendChild(banner);
+  }
+
+  async retryPendingSyncNow() {
+    const ok = await this.savePersistence({ manualRetry: true });
+    if (ok) {
+      this.showToast('✅ Sincronización con la nube completada exitosamente.', 'success');
+    } else {
+      this.showToast('⚠️ Aún no se pudo conectar con la nube. Tus datos siguen protegidos en este equipo.', 'danger');
+    }
+    return ok;
+  }
+
+  mergeLocalIntoRemoteOnLoad(remoteData, localData) {
+    const merged = JSON.parse(JSON.stringify(remoteData || {}));
+    if (!Array.isArray(merged.products)) merged.products = [];
+    if (!Array.isArray(merged.recentTransactions)) merged.recentTransactions = [];
+
+    const remoteDeletedIds = new Set([
+      ...(Array.isArray(merged.deletedProductIds) ? merged.deletedProductIds.map(String) : []),
+      ...(Array.isArray(localData?.deletedProductIds) ? localData.deletedProductIds.map(String) : [])
+    ]);
+    merged.deletedProductIds = Array.from(remoteDeletedIds).slice(-200);
+    merged.products = merged.products.filter(p => p && p.id && !remoteDeletedIds.has(String(p.id)));
+
+    const remoteTxIds = new Set(merged.recentTransactions.filter(Boolean).map(t => String(t.id)));
+    const localTxs = Array.isArray(localData?.recentTransactions) ? localData.recentTransactions : [];
+    const unsyncedTxs = localTxs.filter(t => t && t.id && !remoteTxIds.has(String(t.id)));
+    if (unsyncedTxs.length > 0) {
+      merged.recentTransactions = [...unsyncedTxs, ...merged.recentTransactions];
+    }
+
+    const unsyncedTxProdIds = new Set();
+    unsyncedTxs.forEach(tx => {
+      if (tx.status === 'Reversada' || tx.reversada) return;
+      (tx.items || []).forEach(item => {
+        if (item && item.id) unsyncedTxProdIds.add(String(item.id));
+      });
+    });
+
+    const localProdMap = new Map(
+      (Array.isArray(localData?.products) ? localData.products : [])
+        .filter(Boolean)
+        .map(p => [String(p.id), p])
+    );
+    const mergedProdIds = new Set();
+    merged.products.forEach(rp => {
+      if (!rp || !rp.id) return;
+      const pId = String(rp.id);
+      mergedProdIds.add(pId);
+      if (unsyncedTxProdIds.has(pId)) {
+        const lp = localProdMap.get(pId);
+        if (lp) {
+          const rStock = parseFloat(String(rp.stock ?? 0).replace(',', '.')) || 0;
+          const lStock = parseFloat(String(lp.stock ?? 0).replace(',', '.')) || 0;
+          if (lStock < rStock) {
+            rp.stock = lp.stock;
+            rp.status = lp.status;
+            const rSold = parseFloat(String(rp.sold30d ?? 0).replace(',', '.')) || 0;
+            const lSold = parseFloat(String(lp.sold30d ?? 0).replace(',', '.')) || 0;
+            rp.sold30d = Math.max(rSold, lSold);
+          }
+          if (lp.monthlySales && typeof lp.monthlySales === 'object') {
+            if (!rp.monthlySales) rp.monthlySales = {};
+            for (const [mKey, daysObj] of Object.entries(lp.monthlySales)) {
+              if (!rp.monthlySales[mKey]) {
+                rp.monthlySales[mKey] = Object.assign({}, daysObj);
+              } else if (daysObj && typeof daysObj === 'object') {
+                for (const [dKey, dVal] of Object.entries(daysObj)) {
+                  rp.monthlySales[mKey][dKey] = Math.max(
+                    Number(rp.monthlySales[mKey][dKey]) || 0,
+                    Number(dVal) || 0
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    });
+
+    for (const [pId, lp] of localProdMap.entries()) {
+      if (!mergedProdIds.has(pId) && !remoteDeletedIds.has(pId)) {
+        merged.products.unshift(lp);
+        mergedProdIds.add(pId);
+      }
+    }
+
+    ['purchases', 'expenses', 'abonosVentas', 'abonosCompras', 'customerCredits', 'customers', 'suppliers', 'cashShiftsHistory'].forEach(listKey => {
+      const localArr = Array.isArray(localData?.[listKey]) ? localData[listKey] : [];
+      if (localArr.length === 0) return;
+      if (!Array.isArray(merged[listKey])) merged[listKey] = [];
+      const existingIds = new Set();
+      merged[listKey].forEach(item => {
+        if (!item) return;
+        if (item.id) existingIds.add(String(item.id));
+        if (listKey === 'cashShiftsHistory' && item.shiftId) existingIds.add(String(item.shiftId));
+      });
+      const missing = localArr.filter(item => {
+        if (!item) return false;
+        const idStr = item.id ? String(item.id) : '';
+        const shiftStr = (listKey === 'cashShiftsHistory' && item.shiftId) ? String(item.shiftId) : '';
+        if (!idStr && !shiftStr) return false;
+        return (!idStr || !existingIds.has(idStr)) && (!shiftStr || !existingIds.has(shiftStr));
+      });
+      if (missing.length > 0) {
+        merged[listKey] = [...missing, ...merged[listKey]];
+      }
+    });
+
+    if (
+      merged.cashShiftLog &&
+      localData?.cashShiftLog &&
+      merged.cashShiftLog.status === 'Abierto' &&
+      localData.cashShiftLog.status === 'Abierto' &&
+      (!merged.cashShiftLog.shiftId || !localData.cashShiftLog.shiftId || merged.cashShiftLog.shiftId === localData.cashShiftLog.shiftId)
+    ) {
+      ['cashSales', 'cardSales', 'cashExpenses'].forEach(f => {
+        merged.cashShiftLog[f] = Math.max(
+          Number(merged.cashShiftLog[f]) || 0,
+          Number(localData.cashShiftLog[f]) || 0
+        );
+      });
+      if (unsyncedTxs.length > 0) {
+        merged.cashShiftLog.expectedCashInDrawer = Math.round(
+          ((Number(merged.cashShiftLog.openingCash) || 0) +
+            (Number(merged.cashShiftLog.cashSales) || 0) -
+            (Number(merged.cashShiftLog.cashExpenses) || 0)) * 100
+        ) / 100;
+        if (merged.store) {
+          merged.store.cashInBox = Math.max(
+            Number(merged.store.cashInBox) || 0,
+            Number(localData.store?.cashInBox) || 0,
+            merged.cashShiftLog.expectedCashInDrawer
+          );
+        }
+      }
+    } else if (merged.cashShiftLog && localData?.cashShiftLog) {
+      if (
+        localData.cashShiftLog.shiftId &&
+        localData.cashShiftLog.shiftId === merged.cashShiftLog.shiftId &&
+        merged.cashShiftLog.status === 'Abierto' &&
+        localData.cashShiftLog.status === 'Cerrado'
+      ) {
+        merged.cashShiftLog = Object.assign({}, localData.cashShiftLog);
+      } else if (
+        localData.cashShiftLog.shiftId &&
+        localData.cashShiftLog.shiftId !== merged.cashShiftLog.shiftId &&
+        (Number(localData.cashShiftLog.openedTimestamp) || 0) > (Number(merged.cashShiftLog.openedTimestamp) || 0)
+      ) {
+        merged.cashShiftLog = Object.assign({}, localData.cashShiftLog);
+        if (merged.store && localData.store?.cashInBox !== undefined) {
+          merged.store.cashInBox = localData.store.cashInBox;
+        }
+      }
+    }
+
+    merged.updatedAt = new Date().toISOString();
+    return merged;
+  }
+
   async loadPersistence() {
     let localData = null;
+    let pendingMeta = null;
     try {
       const local = localStorage.getItem('nexus_pos_data');
       if (local) {
         localData = JSON.parse(local);
       }
     } catch(e) {}
+    try {
+      const rawPending = localStorage.getItem('nexus_pos_pending_sync');
+      if (rawPending) pendingMeta = JSON.parse(rawPending);
+    } catch (_) {}
 
     try {
-      const res = await fetch('/api/data', { cache: 'no-store' });
+      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 12000);
       if (res.ok) {
         const dbData = await res.json();
         if (dbData && dbData.products && Array.isArray(dbData.products)) {
+          const hasPendingFlag = Boolean(pendingMeta && pendingMeta.pending);
+          const remoteTxIds = new Set((dbData.recentTransactions || []).filter(Boolean).map(t => String(t.id)));
+          const remoteProdIds = new Set((dbData.products || []).filter(Boolean).map(p => String(p.id)));
+          const remoteDeletedProdIds = new Set((dbData.deletedProductIds || []).map(String));
+          const hasUnsyncedLocalTxs = Array.isArray(localData?.recentTransactions) &&
+            localData.recentTransactions.some(t => t && t.id && !remoteTxIds.has(String(t.id)));
+          const hasUnsyncedLocalProds = Array.isArray(localData?.products) &&
+            localData.products.some(p => p && p.id && !remoteProdIds.has(String(p.id)) && !remoteDeletedProdIds.has(String(p.id)));
+          const remoteTime = new Date(dbData.updatedAt || 0).getTime();
+          const localTime = new Date(localData?.updatedAt || 0).getTime();
+          const localIsNewer = localTime > remoteTime;
+          const hasUnsyncedLocal = Boolean(
+            localData &&
+            Array.isArray(localData.products) &&
+            (hasPendingFlag || (localIsNewer && (hasUnsyncedLocalTxs || hasUnsyncedLocalProds)))
+          );
+
+          if (hasUnsyncedLocal) {
+            const merged = this.mergeLocalIntoRemoteOnLoad(dbData, localData);
+            this.data = Object.assign({}, INITIAL_DATA, merged);
+            this.data.store = Object.assign({}, INITIAL_DATA.store, merged.store || {});
+            this.data.kpis = Object.assign({}, INITIAL_DATA.kpis, merged.kpis || {});
+            this.data.cashShiftLog = Object.assign({}, INITIAL_DATA.cashShiftLog, merged.cashShiftLog || {});
+            this.data.balanceSheet = Object.assign({}, INITIAL_DATA.balanceSheet, merged.balanceSheet || {});
+            this.data.stockRadarData = Object.assign({}, INITIAL_DATA.stockRadarData, merged.stockRadarData || {});
+            this.sanitizeLoadedData();
+            this.captureSyncBaseline(dbData);
+            try {
+              localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
+            } catch (_) {}
+            this._needsImmediateRecoverySync = true;
+            this.setPendingLocalSync(true, pendingMeta?.lastError || 'Recuperando cambios locales pendientes...', true);
+            console.warn('[NexusApp] Se detectaron cambios locales pendientes y se fusionaron con la nube para evitar pérdida de datos.');
+            return;
+          }
+
           this.data = Object.assign({}, INITIAL_DATA, dbData);
           this.data.store = Object.assign({}, INITIAL_DATA.store, dbData.store || {});
           this.data.kpis = Object.assign({}, INITIAL_DATA.kpis, dbData.kpis || {});
@@ -776,6 +1070,7 @@ class NexusApp {
           this.data.stockRadarData = Object.assign({}, INITIAL_DATA.stockRadarData, dbData.stockRadarData || {});
           this.sanitizeLoadedData();
           this.captureSyncBaseline(this.data);
+          this.setPendingLocalSync(false);
           try {
             localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
           } catch (e) {}
@@ -796,6 +1091,10 @@ class NexusApp {
       this.data.stockRadarData = Object.assign({}, INITIAL_DATA.stockRadarData, localData.stockRadarData || {});
       this.sanitizeLoadedData();
       this.captureSyncBaseline(this.data);
+      if (pendingMeta && pendingMeta.pending) {
+        this._needsImmediateRecoverySync = true;
+        this.setPendingLocalSync(true, pendingMeta.lastError || 'Sin conexión con el servidor', true);
+      }
       console.log('[NexusApp] Persistencia cargada desde LocalStorage.');
     }
     this.sanitizeLoadedData();
@@ -1116,7 +1415,7 @@ class NexusApp {
 
   async mergeWithRemoteBeforeSave() {
     try {
-      const res = await fetch('/api/data', { cache: 'no-store' });
+      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 12000);
       if (!res.ok) return;
       const remote = await res.json();
       if (!remote || !Array.isArray(remote.products)) return;
@@ -1319,7 +1618,7 @@ class NexusApp {
     }
   }
 
-  async savePersistence() {
+  async savePersistence(options = {}) {
     this.data.updatedAt = new Date().toISOString();
 
     // Sincronización automática de métricas globales de inventario y gramaje
@@ -1347,63 +1646,122 @@ class NexusApp {
       console.warn('[NexusApp] Error en LocalStorage save:', e);
     }
 
+    // Marcar cambio local pendiente antes del POST (sin mostrar banner rojo salvo si ya estaba visible)
+    let keepExistingBanner = false;
+    try {
+      const prevPendingRaw = localStorage.getItem('nexus_pos_pending_sync');
+      if (prevPendingRaw) {
+        keepExistingBanner = Boolean(JSON.parse(prevPendingRaw)?.showBanner);
+      }
+    } catch (_) {}
+    this.setPendingLocalSync(true, this._lastSyncError || '', keepExistingBanner);
+
     // Serial queuing to prevent race conditions and payload overwrites
     if (this._isSaving) {
       this._pendingSave = true;
-      return;
+      return this._activeSavePromise ? await this._activeSavePromise : false;
     }
+
     this._isSaving = true;
+    const retryDelays = [0, 1000, 2500];
 
-    try {
-      // Pre-save Omnichannel Merge: nunca sobrescribir ventas ni descuentos de stock hechos en otras terminales
-      await this.mergeWithRemoteBeforeSave();
-      this.syncAllCategoryGrams();
-      if (this.data && Array.isArray(this.data.products)) {
-        if (!this.data.kpis) this.data.kpis = {};
-        this.data.kpis.skusCount = this.data.products.length;
-      }
-      this.data.updatedAt = new Date().toISOString();
-
+    this._activeSavePromise = (async () => {
+      let lastResult = false;
       try {
-        localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
-      } catch (_) {}
+        do {
+          this._pendingSave = false;
 
-      const userRole = this.currentUser?.role || 'Super Admin';
-      const userId = this.currentUser?.id || 'USR-001';
-      const payload = Object.assign({}, this.data, {
-        _syncMeta: {
-          baseUpdatedAt: this._baselineUpdatedAt || null,
-          deletedProductIds: Array.from(this._deletedProductIds || []),
-          deletedTxIds: Array.from(this._deletedTxIds || []),
-          manualStockOverrideIds: Array.from(this._manualStockOverrideIds || [])
-        }
-      });
+          // Pre-save Omnichannel Merge: nunca sobrescribir ventas ni descuentos de stock hechos en otras terminales
+          await this.mergeWithRemoteBeforeSave();
+          this.syncAllCategoryGrams();
+          if (this.data && Array.isArray(this.data.products)) {
+            if (!this.data.kpis) this.data.kpis = {};
+            this.data.kpis.skusCount = this.data.products.length;
+          }
+          this.data.updatedAt = new Date().toISOString();
 
-      const res = await fetch('/api/data', {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'X-Nexus-User-Id': userId,
-          'X-Nexus-Role': userRole
-        },
-        body: JSON.stringify(payload)
-      });
+          try {
+            localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
+          } catch (_) {}
 
-      if (res.ok) {
-        if (this._manualStockOverrideIds) this._manualStockOverrideIds.clear();
-        if (this._deletedProductIds) this._deletedProductIds.clear();
-        if (this._deletedTxIds) this._deletedTxIds.clear();
-        this.captureSyncBaseline(this.data);
+          const userRole = this.currentUser?.role || 'Super Admin';
+          const userId = this.currentUser?.id || 'USR-001';
+          const payload = Object.assign({}, this.data, {
+            _syncMeta: {
+              baseUpdatedAt: this._baselineUpdatedAt || null,
+              deletedProductIds: Array.from(this._deletedProductIds || []),
+              deletedTxIds: Array.from(this._deletedTxIds || []),
+              manualStockOverrideIds: Array.from(this._manualStockOverrideIds || [])
+            }
+          });
+
+          let attemptSynced = false;
+          let lastErrMsg = '';
+
+          for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+            if (retryDelays[attempt] > 0) {
+              await new Promise(r => setTimeout(r, retryDelays[attempt]));
+            }
+            try {
+              const res = await this.fetchWithTimeout('/api/data', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Nexus-User-Id': userId,
+                  'X-Nexus-Role': userRole
+                },
+                body: JSON.stringify(payload)
+              }, 15000);
+
+              if (res.ok) {
+                if (!this._pendingSave) {
+                  if (this._manualStockOverrideIds) this._manualStockOverrideIds.clear();
+                  if (this._deletedProductIds) this._deletedProductIds.clear();
+                  if (this._deletedTxIds) this._deletedTxIds.clear();
+                  this.captureSyncBaseline(this.data);
+                }
+                attemptSynced = true;
+                break;
+              } else {
+                let errDetail = `HTTP ${res.status}`;
+                try {
+                  const errJson = await res.json();
+                  if (errJson && errJson.error) errDetail = errJson.error;
+                } catch (_) {}
+                lastErrMsg = errDetail;
+                console.warn(`[NexusApp] Error del servidor en POST /api/data (intento ${attempt + 1}/${retryDelays.length}):`, errDetail);
+                if (res.status === 400 || res.status === 403) {
+                  break;
+                }
+              }
+            } catch (e) {
+              lastErrMsg = e && e.name === 'AbortError'
+                ? 'Tiempo de espera agotado conectando al servidor'
+                : (e?.message || 'Error de red');
+              console.warn(`[NexusApp] No se pudo sincronizar con backend REST (intento ${attempt + 1}/${retryDelays.length}):`, lastErrMsg);
+            }
+          }
+
+          if (attemptSynced) {
+            if (!this._pendingSave) {
+              this.setPendingLocalSync(false);
+            }
+            lastResult = true;
+          } else {
+            this.setPendingLocalSync(true, lastErrMsg || 'Sin conexión al servidor', true);
+            lastResult = false;
+            break;
+          }
+        } while (this._pendingSave);
+
+        return lastResult;
+      } finally {
+        this._isSaving = false;
+        this._activeSavePromise = null;
       }
-    } catch(e) {
-      console.warn('[NexusApp] No se pudo sincronizar con backend REST:', e);
-    } finally {
-      this._isSaving = false;
-      if (this._pendingSave) {
-        this._pendingSave = false;
-        this.savePersistence();
-      }
-    }
+    })();
+
+    return await this._activeSavePromise;
   }
 
   /* --------------------------------------------------------------------------
@@ -1412,6 +1770,21 @@ class NexusApp {
   setupRealtimeSync() {
     // 1. Cross-Tab Live Sync via LocalStorage storage events
     window.addEventListener('storage', async (e) => {
+      if (e.key === 'nexus_pos_pending_sync') {
+        let isPending = false;
+        let errMsg = '';
+        if (e.newValue) {
+          try {
+            const p = JSON.parse(e.newValue);
+            isPending = Boolean(p && p.pending);
+            errMsg = p?.lastError || '';
+          } catch (_) {}
+        }
+        this._hasPendingLocalSync = isPending;
+        this._lastSyncError = errMsg;
+        this.renderSyncStatusBanner();
+        return;
+      }
       if (e.key === 'nexus_pos_data' && e.newValue) {
         try {
           const parsed = JSON.parse(e.newValue);
@@ -1445,6 +1818,17 @@ class NexusApp {
         await this.syncRemoteDataIfChanged();
       }
     });
+    window.addEventListener('online', () => {
+      if (this.hasPendingLocalSync() && !this._isSaving) {
+        this.savePersistence();
+      }
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (this._isSaving || this._pendingSave || this.hasPendingLocalSync()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
 
     // 3. Heartbeat live polling (every 12s if tab is visible)
     setInterval(async () => {
@@ -1461,8 +1845,16 @@ class NexusApp {
 
   async syncRemoteDataIfChanged() {
     if (this._isSaving || this._pendingSave || this._isSubmittingProduct || this._isSubmittingPurchase || this._isProcessingPayment) return;
+    if (this.hasPendingLocalSync()) {
+      const nowMs = Date.now();
+      if (nowMs - (this._lastAutoRetryAt || 0) >= 15000) {
+        this._lastAutoRetryAt = nowMs;
+        await this.savePersistence();
+      }
+      return;
+    }
     try {
-      const res = await fetch('/api/data', { cache: 'no-store' });
+      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 10000);
       if (this._isSaving || this._pendingSave || this._isSubmittingProduct || this._isSubmittingPurchase || this._isProcessingPayment) return;
       if (res.ok) {
         const remote = await res.json();
@@ -24562,6 +24954,22 @@ class NexusApp {
 
     filtered = this.sortRadarMetrics(filtered);
 
+    if (this.radarSearchTerm) {
+      const exactNorm = this.normalizeSearchStr(this.radarSearchTerm);
+      if (exactNorm) {
+        const exactSkuMatches = [];
+        const otherMatches = [];
+        filtered.forEach(m => {
+          if (this.normalizeSearchStr(m.product?.sku) === exactNorm) {
+            exactSkuMatches.push(m);
+          } else {
+            otherMatches.push(m);
+          }
+        });
+        filtered = [...exactSkuMatches, ...otherMatches];
+      }
+    }
+
     if (filtered.length === 0) {
       container.innerHTML = `
         <div style="grid-column: 1 / -1; text-align: center; padding: 4rem 1rem; color: var(--text-subtle);">
@@ -26958,6 +27366,7 @@ class NexusApp {
 
     this._isProcessingPayment = true;
     const confirmPayBtn = document.getElementById('confirm-payment-btn');
+    const origPayBtnHtml = confirmPayBtn ? confirmPayBtn.innerHTML : '';
     if (confirmPayBtn) confirmPayBtn.disabled = true;
     try {
     const modal = document.getElementById('checkout-modal');
@@ -27390,23 +27799,31 @@ class NexusApp {
     const mVoucherInput = document.getElementById('mixed-voucher-input');
     if (mVoucherInput) mVoucherInput.value = '';
 
-    if (modal) modal.classList.remove('open');
-
     // Show Printable Receipt Modal
     const modalTitle = document.getElementById('receipt-modal-title');
     if (modalTitle) modalTitle.innerHTML = '🧾 Comprobante de Venta POS';
     const receiptBody = document.getElementById('receipt-modal-body');
     if (receiptBody) receiptBody.innerHTML = receiptHtml;
-    this.openModal('receipt-modal');
 
-    await this.savePersistence();
+    if (confirmPayBtn) confirmPayBtn.textContent = '⏳ Guardando...';
+    const syncedToCloud = await this.savePersistence();
+
+    if (modal) modal.classList.remove('open');
+    this.openModal('receipt-modal');
 
     this.syncAllModules();
 
-    this.showToast(`¡Venta #${newTxId} (${txPaymentMethod}) completada y guardada!`, 'success');
+    if (syncedToCloud) {
+      this.showToast(`¡Venta #${newTxId} (${txPaymentMethod}) completada y guardada!`, 'success');
+    } else {
+      this.showToast(`⚠️ Venta #${newTxId} guardada SOLO localmente (sin confirmar en la nube). Usa "Reintentar sincronización" antes de recargar.`, 'danger');
+    }
     } finally {
       this._isProcessingPayment = false;
-      if (confirmPayBtn) confirmPayBtn.disabled = false;
+      if (confirmPayBtn) {
+        confirmPayBtn.disabled = false;
+        if (origPayBtnHtml) confirmPayBtn.innerHTML = origPayBtnHtml;
+      }
     }
   }
 
