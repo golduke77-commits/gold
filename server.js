@@ -190,7 +190,7 @@ app.get('/api/data', async (req, res) => {
       await ensureDbConnected();
     }
     if (mongoConnected) {
-      const doc = await DataModel.findOne({ key: 'main_store' });
+      const doc = await DataModel.findOne({ key: 'main_store' }).lean();
       if (doc && doc.content) {
         return res.json(doc.content);
       }
@@ -385,10 +385,10 @@ app.post('/api/data', async (req, res) => {
     saveLocalDb(data);
 
     if (mongoConnected) {
-      await DataModel.findOneAndUpdate(
+      await DataModel.updateOne(
         { key: 'main_store' },
-        { content: data, updatedAt: new Date() },
-        { upsert: true, new: true }
+        { $set: { content: data, updatedAt: new Date() } },
+        { upsert: true }
       );
     } else if (process.env.VERCEL) {
       return res.status(503).json({ error: 'Error de persistencia: No se pudo conectar a MongoDB Atlas en Vercel.' });

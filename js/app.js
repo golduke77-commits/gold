@@ -775,6 +775,19 @@ class NexusApp {
     }
   }
 
+  async compressJsonGzip(jsonString) {
+    if (typeof CompressionStream === 'undefined' || typeof Blob === 'undefined' || typeof Response === 'undefined') {
+      return null;
+    }
+    try {
+      const stream = new Blob([jsonString]).stream().pipeThrough(new CompressionStream('gzip'));
+      const ab = await new Response(stream).arrayBuffer();
+      return ab && ab.byteLength > 0 ? new Uint8Array(ab) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   hasPendingLocalSync() {
     if (this._hasPendingLocalSync) return true;
     try {
@@ -1022,7 +1035,7 @@ class NexusApp {
     } catch (_) {}
 
     try {
-      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 12000);
+      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 25000);
       if (res.ok) {
         const dbData = await res.json();
         if (dbData && dbData.products && Array.isArray(dbData.products)) {
@@ -1415,7 +1428,7 @@ class NexusApp {
 
   async mergeWithRemoteBeforeSave() {
     try {
-      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 12000);
+      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 25000);
       if (!res.ok) return;
       const remote = await res.json();
       if (!remote || !Array.isArray(remote.products)) return;
@@ -1663,7 +1676,7 @@ class NexusApp {
     }
 
     this._isSaving = true;
-    const retryDelays = [0, 1000, 2500];
+    const retryDelays = [0, 2000, 4000];
 
     this._activeSavePromise = (async () => {
       let lastResult = false;
@@ -1695,6 +1708,10 @@ class NexusApp {
             }
           });
 
+          const rawJsonBody = JSON.stringify(payload);
+          const gzipBody = await this.compressJsonGzip(rawJsonBody);
+          let useGzip = Boolean(gzipBody && gzipBody.byteLength < rawJsonBody.length);
+
           let attemptSynced = false;
           let lastErrMsg = '';
 
@@ -1703,15 +1720,19 @@ class NexusApp {
               await new Promise(r => setTimeout(r, retryDelays[attempt]));
             }
             try {
+              const reqHeaders = {
+                'Content-Type': 'application/json',
+                'X-Nexus-User-Id': userId,
+                'X-Nexus-Role': userRole
+              };
+              if (useGzip) {
+                reqHeaders['Content-Encoding'] = 'gzip';
+              }
               const res = await this.fetchWithTimeout('/api/data', {
                 method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Nexus-User-Id': userId,
-                  'X-Nexus-Role': userRole
-                },
-                body: JSON.stringify(payload)
-              }, 15000);
+                headers: reqHeaders,
+                body: useGzip ? gzipBody : rawJsonBody
+              }, 35000);
 
               if (res.ok) {
                 if (!this._pendingSave) {
@@ -1730,7 +1751,11 @@ class NexusApp {
                 } catch (_) {}
                 lastErrMsg = errDetail;
                 console.warn(`[NexusApp] Error del servidor en POST /api/data (intento ${attempt + 1}/${retryDelays.length}):`, errDetail);
-                if (res.status === 400 || res.status === 403) {
+                if (useGzip && (res.status === 415 || res.status === 400)) {
+                  useGzip = false;
+                  continue;
+                }
+                if (res.status === 403 || (res.status === 400 && !useGzip)) {
                   break;
                 }
               }
@@ -1847,14 +1872,14 @@ class NexusApp {
     if (this._isSaving || this._pendingSave || this._isSubmittingProduct || this._isSubmittingPurchase || this._isProcessingPayment) return;
     if (this.hasPendingLocalSync()) {
       const nowMs = Date.now();
-      if (nowMs - (this._lastAutoRetryAt || 0) >= 15000) {
+      if (nowMs - (this._lastAutoRetryAt || 0) >= 30000) {
         this._lastAutoRetryAt = nowMs;
         await this.savePersistence();
       }
       return;
     }
     try {
-      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 10000);
+      const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 20000);
       if (this._isSaving || this._pendingSave || this._isSubmittingProduct || this._isSubmittingPurchase || this._isProcessingPayment) return;
       if (res.ok) {
         const remote = await res.json();
