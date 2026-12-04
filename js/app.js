@@ -857,19 +857,32 @@ class NexusApp {
     const safeErr = errorMsg ? ` (${this.escapeHtml(String(errorMsg).slice(0, 90))})` : '';
     banner.innerHTML = `
       <span style="font-weight:700; line-height:1.35;">⚠️ Cambios guardados SOLO localmente (sin confirmar en la nube). No recargues sin sincronizar.${safeErr}</span>
-      <button type="button" onclick="app.retryPendingSyncNow()" style="background:#FEF2F2; color:#991B1B; border:none; border-radius:6px; padding:6px 12px; font-weight:800; font-size:0.8rem; cursor:pointer; white-space:nowrap;">🔄 Reintentar sincronización</button>
+      <button type="button" id="nexus-sync-retry-btn" onclick="app.retryPendingSyncNow()" style="background:#FEF2F2; color:#991B1B; border:none; border-radius:6px; padding:6px 12px; font-weight:800; font-size:0.8rem; cursor:pointer; white-space:nowrap;">🔄 Reintentar sincronización</button>
     `;
     if (!existing) document.body.appendChild(banner);
   }
 
   async retryPendingSyncNow() {
-    const ok = await this.savePersistence({ manualRetry: true });
-    if (ok) {
-      this.showToast('✅ Sincronización con la nube completada exitosamente.', 'success');
-    } else {
-      this.showToast('⚠️ Aún no se pudo conectar con la nube. Tus datos siguen protegidos en este equipo.', 'danger');
+    const btn = typeof document !== 'undefined' ? document.getElementById('nexus-sync-retry-btn') : null;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ Sincronizando...';
     }
-    return ok;
+    try {
+      const ok = await this.savePersistence({ manualRetry: true });
+      if (ok) {
+        this.showToast('✅ Sincronización con la nube completada exitosamente.', 'success');
+      } else {
+        this.showToast('⚠️ Aún no se pudo conectar con la nube. Tus datos siguen protegidos en este equipo.', 'danger');
+      }
+      return ok;
+    } finally {
+      const liveBtn = typeof document !== 'undefined' ? document.getElementById('nexus-sync-retry-btn') : null;
+      if (liveBtn) {
+        liveBtn.disabled = false;
+        liveBtn.textContent = '🔄 Reintentar sincronización';
+      }
+    }
   }
 
   mergeLocalIntoRemoteOnLoad(remoteData, localData) {
@@ -1714,11 +1727,14 @@ class NexusApp {
 
           let attemptSynced = false;
           let lastErrMsg = '';
+          let gzipFallbackDone = false;
+          let skipNextDelay = false;
 
           for (let attempt = 0; attempt < retryDelays.length; attempt++) {
-            if (retryDelays[attempt] > 0) {
+            if (retryDelays[attempt] > 0 && !skipNextDelay) {
               await new Promise(r => setTimeout(r, retryDelays[attempt]));
             }
+            skipNextDelay = false;
             try {
               const reqHeaders = {
                 'Content-Type': 'application/json',
@@ -1751,8 +1767,12 @@ class NexusApp {
                 } catch (_) {}
                 lastErrMsg = errDetail;
                 console.warn(`[NexusApp] Error del servidor en POST /api/data (intento ${attempt + 1}/${retryDelays.length}):`, errDetail);
-                if (useGzip && (res.status === 415 || res.status === 400)) {
+                if (useGzip && !gzipFallbackDone && (res.status === 415 || res.status === 400 || res.status === 500)) {
+                  console.warn('[NexusApp] Reintentando POST /api/data sin compresión Gzip por compatibilidad.');
                   useGzip = false;
+                  gzipFallbackDone = true;
+                  skipNextDelay = true;
+                  attempt--;
                   continue;
                 }
                 if (res.status === 403 || (res.status === 400 && !useGzip)) {
@@ -1782,6 +1802,7 @@ class NexusApp {
         return lastResult;
       } finally {
         this._isSaving = false;
+        this._pendingSave = false;
         this._activeSavePromise = null;
       }
     })();
