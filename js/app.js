@@ -4087,6 +4087,8 @@ class NexusApp {
           } else {
             // Reabastecimiento de producto existente
             targetProd.measureType = isExtras ? 'Unidades' : measureType;
+            targetProd.weightUnit = (isExtras || !isPesaje) ? 'u.' : 'g';
+            targetProd.unit = targetProd.weightUnit;
             targetProd.category = catObj.id;
             targetProd.categoryName = catObj.name;
             targetProd.isExtra = isExtras;
@@ -4096,11 +4098,31 @@ class NexusApp {
               targetProd.supplier = 'Proveedor General';
             }
             const currentStock = this.parseCleanNumber(targetProd.stock) || 0;
-            targetProd.stock = Math.round((currentStock + quantity) * 100) / 100;
+            const oldCost = this.parseCleanNumber(targetProd.cost) || 0;
+            const oldPieceWeight = this.parseCleanNumber(targetProd.pieceWeight !== undefined ? targetProd.pieceWeight : targetProd.weight) || 0;
+
             if (unitCost > 0) {
-              targetProd.cost = unitCost;
+              if (currentStock > 0 && oldCost > 0) {
+                if (isPesaje || isExtras || (productGrams <= 0 && oldPieceWeight <= 0)) {
+                  const totalUnitsAfter = currentStock + quantity;
+                  targetProd.cost = totalUnitsAfter > 0
+                    ? Math.round(((currentStock * oldCost + quantity * unitCost) / totalUnitsAfter) * 100) / 100
+                    : unitCost;
+                } else {
+                  const effOldGrams = currentStock * (oldPieceWeight || productGrams);
+                  const effNewGrams = quantity * (productGrams || oldPieceWeight);
+                  const totalGramsAfter = effOldGrams + effNewGrams;
+                  targetProd.cost = totalGramsAfter > 0
+                    ? Math.round(((effOldGrams * oldCost + effNewGrams * unitCost) / totalGramsAfter) * 100) / 100
+                    : unitCost;
+                }
+              } else {
+                targetProd.cost = unitCost;
+              }
             }
-            if (isUnidades && productGrams > 0 && !isExtras) {
+
+            targetProd.stock = Math.round((currentStock + quantity) * 100) / 100;
+            if (isUnidades && productGrams > 0 && !isExtras && (currentStock <= 0 || oldPieceWeight <= 0)) {
               targetProd.pieceWeight = productGrams;
               targetProd.weight = productGrams;
             }
@@ -4233,18 +4255,16 @@ class NexusApp {
               suppObj.creditBalance = Math.round(((Number(suppObj.creditBalance) || 0) + totalCost) * 100) / 100;
             }
           } else if (paymentMethod && paymentMethod.toLowerCase().includes('efectivo')) {
-            // Descontar de gaveta de caja solo si el monto es viable frente al efectivo disponible
-            const currentDrawerCash = Number(this.data.cashShiftLog?.expectedCashInDrawer) || 0;
-            if (totalCost <= currentDrawerCash && currentDrawerCash > 0) {
-              if (!this.data.cashShiftLog) {
-                this.data.cashShiftLog = { openingCash: 0, cashSales: 0, cashExpenses: 0, expectedCashInDrawer: 0, status: 'Abierto' };
-              }
-              this.data.cashShiftLog.cashExpenses = Math.round(((Number(this.data.cashShiftLog.cashExpenses) || 0) + totalCost) * 100) / 100;
-              this.data.cashShiftLog.expectedCashInDrawer = Math.round(((Number(this.data.cashShiftLog.openingCash) || 0) + (Number(this.data.cashShiftLog.cashSales) || 0) - (Number(this.data.cashShiftLog.cashExpenses) || 0)) * 100) / 100;
-              if (this.data.store) {
-                this.data.store.cashInBox = this.data.cashShiftLog.expectedCashInDrawer;
-              }
+            // Registrar egreso en gaveta de caja siempre que la compra se pague en Efectivo
+            if (!this.data.cashShiftLog) {
+              this.data.cashShiftLog = { openingCash: 0, cashSales: 0, cashExpenses: 0, expectedCashInDrawer: 0, status: 'Abierto' };
             }
+            this.data.cashShiftLog.cashExpenses = Math.round(((Number(this.data.cashShiftLog.cashExpenses) || 0) + totalCost) * 100) / 100;
+            this.data.cashShiftLog.expectedCashInDrawer = Math.round(((Number(this.data.cashShiftLog.openingCash) || 0) + (Number(this.data.cashShiftLog.cashSales) || 0) - (Number(this.data.cashShiftLog.cashExpenses) || 0)) * 100) / 100;
+            if (this.data.store) {
+              this.data.store.cashInBox = this.data.cashShiftLog.expectedCashInDrawer;
+            }
+            newPO.deductedFromDrawer = true;
           }
 
           // 4. Cerrar modal y limpiar formulario de inmediato para impedir doble envío durante la espera de red
@@ -10780,7 +10800,7 @@ class NexusApp {
     const tbody = document.getElementById('fin-compras-tbody');
     if (!tbody) return;
     if (!this.data.purchases || this.data.purchases.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:2.5rem 1rem; color:var(--text-muted);"><div style="font-size:1.5rem; margin-bottom:0.5rem;">📦</div><div style="font-weight:600;">No hay órdenes de compra registradas</div><div style="font-size:0.8rem; margin-top:0.25rem;">Haga clic en "+ Nueva Orden de Compra" para registrar una entrada de stock.</div></td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:2.5rem 1rem; color:var(--text-muted);"><div style="font-size:1.5rem; margin-bottom:0.5rem;">📦</div><div style="font-weight:600;">No hay órdenes de compra registradas</div><div style="font-size:0.8rem; margin-top:0.25rem;">Haga clic en "+ Nueva Orden de Compra" para registrar una entrada de stock.</div></td></tr>`;
       return;
     }
     const canDeletePO = this.isAdminUser();
@@ -10814,7 +10834,9 @@ class NexusApp {
         }
       }
 
-      const gramsDisplay = totalGrams > 0 ? ` <span class="badge" style="background:#FEF3C7; color:#D97706; font-size:0.72rem; padding:1px 5px; font-weight:700; margin-left:2px;">⚖️ ${totalGrams}g</span>` : '';
+      const isPesajePo = (po.measureType || (totalGrams > 0 && qty === totalGrams ? 'Pesaje' : 'Unidades')) === 'Pesaje';
+      const qtyDisplay = isPesajePo ? `${qty} g` : `${qty} u.`;
+      const gramsDisplay = (!isPesajePo && totalGrams > 0) ? ` <span class="badge" style="background:#FEF3C7; color:#D97706; font-size:0.72rem; padding:1px 5px; font-weight:700; margin-left:2px;">⚖️ ${totalGrams}g</span>` : '';
       const costLabel = totalGrams > 0 ? `Costo / g: ${this.formatCurrency(unitCost)}` : `Costo / u.: ${this.formatCurrency(unitCost)}`;
 
       return `
@@ -10824,7 +10846,7 @@ class NexusApp {
           <td>${this.escapeHtml(po.date)}</td>
           <td>
             <div style="display:flex; align-items:center; flex-wrap:wrap; gap:3px;">
-              <span class="font-bold">${qty} ítems</span>
+              <span class="font-bold">${qtyDisplay}</span>
               ${gramsDisplay}
             </div>
             ${unitCost ? `<div class="text-xs" style="color:var(--text-muted); margin-top:2px;">${costLabel}</div>` : ''}
