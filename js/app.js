@@ -2964,6 +2964,7 @@ class NexusApp {
     if (userForm) {
       userForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (this._isSubmittingUser) return;
         if (!this.canPerformAction('create', 'user')) {
           this.showToast('Acceso Denegado: Solo el Super Admin puede crear usuarios.', 'danger');
           return;
@@ -2976,35 +2977,60 @@ class NexusApp {
           this.showToast('La contraseña debe contener al menos 4 caracteres.', 'warning');
           return;
         }
-        const customPermissions = this.getSelectedPermissions('add-user-perm-box', 'add-usr-perm');
+        const duplicateUser = (this.data.users || []).find(u =>
+          u &&
+          String(u.name || '').trim().toLowerCase() === name.toLowerCase() &&
+          String(u.email || '').trim().toLowerCase() === email.toLowerCase()
+        );
+        if (duplicateUser) {
+          this.showToast(`El usuario "${name}" con ese correo ya existe (${duplicateUser.id}).`, 'warning');
+          return;
+        }
 
-        let maxNum = 0;
-        (this.data.users || []).forEach(u => {
-          const match = (u.id || '').match(/USR-(\d+)/i);
-          if (match) {
-            const num = parseInt(match[1], 10);
-            if (!isNaN(num) && num > maxNum) maxNum = num;
+        this._isSubmittingUser = true;
+        const submitBtn = userForm.querySelector('button[type="submit"]');
+        const origBtnHtml = submitBtn ? submitBtn.innerHTML : '';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = '⏳ Creando...';
+        }
+        try {
+          const customPermissions = this.getSelectedPermissions('add-user-perm-box', 'add-usr-perm');
+
+          let maxNum = 0;
+          (this.data.users || []).forEach(u => {
+            const match = (u.id || '').match(/USR-(\d+)/i);
+            if (match) {
+              const num = parseInt(match[1], 10);
+              if (!isNaN(num) && num > maxNum) maxNum = num;
+            }
+          });
+          const nextNum = Math.max(maxNum + 1, (this.data.users || []).length + 1);
+          const nextId = `USR-${String(nextNum).padStart(3, '0')}`;
+
+          const newUser = {
+            id: nextId,
+            name, email, password, role,
+            customPermissions: customPermissions.length > 0 ? customPermissions : null,
+            status: "Active",
+            lastLogin: "Ahora mismo",
+            avatar: "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120&auto=format&fit=crop&q=80"
+          };
+          this.data.users.push(newUser);
+          this.ensureOrderedUserIds();
+          await this.savePersistence();
+          this.renderUsersTable();
+          this.renderPerfilesTable();
+          userForm.reset();
+          this.closeModal('user-modal');
+          this.showToast(`Usuario "${name}" (${newUser.id}) creado exitosamente con el rol ${role}`, 'success');
+        } finally {
+          this._isSubmittingUser = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            if (origBtnHtml) submitBtn.innerHTML = origBtnHtml;
           }
-        });
-        const nextNum = Math.max(maxNum + 1, (this.data.users || []).length + 1);
-        const nextId = `USR-${String(nextNum).padStart(3, '0')}`;
-
-        const newUser = {
-          id: nextId,
-          name, email, password, role,
-          customPermissions: customPermissions.length > 0 ? customPermissions : null,
-          status: "Active",
-          lastLogin: "Ahora mismo",
-          avatar: "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120&auto=format&fit=crop&q=80"
-        };
-        this.data.users.push(newUser);
-        this.ensureOrderedUserIds();
-        await this.savePersistence();
-        this.renderUsersTable();
-        this.renderPerfilesTable();
-        userForm.reset();
-        this.closeModal('user-modal');
-        this.showToast(`Usuario "${name}" (${nextId}) creado exitosamente con el rol ${role}`, 'success');
+        }
       });
     }
 
@@ -6431,9 +6457,9 @@ class NexusApp {
     }
     const u = (this.data.users || []).find(usr => usr.id === id);
     const isGhostSession = this.currentUser && this.currentUser.id === this._ghost().id;
-    // Only the ghost owner can delete Super Admin accounts
-    if (!isGhostSession && u && (u.role === 'Super Admin' || u.id === 'USR-001')) {
-      this.showToast('Acción Prohibida: La cuenta de Super Admin no puede eliminarse desde este nivel de acceso.', 'danger');
+    // Only the ghost owner can delete the primary root Super Admin (USR-001)
+    if (!isGhostSession && u && u.id === 'USR-001') {
+      this.showToast('Acción Prohibida: La cuenta raíz principal (USR-001) no puede eliminarse.', 'danger');
       return;
     }
     if (this.currentUser && this.currentUser.id === id) {
@@ -7630,7 +7656,8 @@ class NexusApp {
     tbody.innerHTML = this.data.users.map(u => {
       const hasCustom = u.customPermissions && Array.isArray(u.customPermissions) && u.customPermissions.length > 0;
       const permBadge = hasCustom ? `<span class="badge badge-warning" style="margin-left:4px; font-size:0.68rem;" title="Permisos Personalizados Activos">Especial</span>` : '';
-      const isRootUser = u.id === 'USR-001' || u.role === 'Super Admin';
+      const isRootUser = u.id === 'USR-001';
+      const isSelfSession = this.currentUser && this.currentUser.id === u.id;
 
       let actionHtml = '';
       if (!canEditUser && !canDeleteUser) {
@@ -7642,10 +7669,12 @@ class NexusApp {
           ? `<button class="btn-action-key" title="Cambiar / Restablecer Contraseña" onclick="app.openAdminChangePasswordModal('${u.id}')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="vertical-align:-1px;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Clave</button>` 
           : '';
         const editBtn = canEditUser ? `<button class="btn-action-edit" onclick="app.openEditUserModal('${u.id}')">Editar</button>` : '';
-        // Ghost owner can delete any user including Super Admins; regular sessions see root badge
+        // Only primary root (USR-001) and active session are protected from deletion
         const deleteBtn = (isRootUser && !isGhostSession)
           ? `<span class="badge" style="background:#EEF2FF; color:#4F46E5; font-size:0.72rem; font-weight:700;">Raíz</span>`
-          : (canDeleteUser ? `<button class="btn-action-delete" onclick="app.deleteUser('${u.id}')">Eliminar</button>` : '');
+          : (isSelfSession
+            ? `<span class="badge" style="background:#ECFDF5; color:#047857; font-size:0.72rem; font-weight:700;">Sesión</span>`
+            : (canDeleteUser ? `<button class="btn-action-delete" onclick="app.deleteUser('${u.id}')">Eliminar</button>` : ''));
         actionHtml = `<div class="action-btn-group">${keyBtn}${editBtn}${deleteBtn}</div>`;
       }
 
