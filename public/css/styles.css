@@ -2881,6 +2881,19 @@ body.not-authenticated #app {
     box-shadow: 4px 0 30px rgba(0, 0, 0, 0.6) !important;
   }
 
+  /* Hide floating Copilot IA button while mobile sidebar drawer is open so it never covers Logout */
+  body.mobile-sidebar-open .nexus-ai-fab,
+  body:has(.sidebar.mobile-open) .nexus-ai-fab {
+    opacity: 0 !important;
+    pointer-events: none !important;
+    visibility: hidden !important;
+  }
+
+  body.mobile-sidebar-open #app,
+  #app:has(.sidebar.mobile-open) {
+    z-index: 10000;
+  }
+
   /* collapsed on mobile = same as closed unless mobile-open */
   .sidebar.collapsed {
     width: 280px !important;

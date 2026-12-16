@@ -2838,12 +2838,14 @@ class NexusApp {
 
     if (isOpen) {
       sidebar.classList.add('mobile-open');
+      document.body.classList.add('mobile-sidebar-open');
       if (backdrop) {
         backdrop.classList.add('active');
         backdrop.style.pointerEvents = 'auto';
       }
     } else {
       sidebar.classList.remove('mobile-open');
+      document.body.classList.remove('mobile-sidebar-open');
       if (backdrop) {
         backdrop.classList.remove('active');
         backdrop.style.pointerEvents = 'none';

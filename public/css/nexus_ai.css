@@ -41,6 +41,13 @@
   border-radius: 50%;
 }
 
+body.mobile-sidebar-open .nexus-ai-fab,
+body:has(.sidebar.mobile-open) .nexus-ai-fab {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  visibility: hidden !important;
+}
+
 /* Backdrop */
 .nexus-ai-backdrop {
   position: fixed;
