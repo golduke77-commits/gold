@@ -2151,7 +2151,7 @@ class NexusApp {
           this.attachGlobalNumberMasks();
           return;
         }
-        const user = this.data.users.find(u => u.email?.toLowerCase() === parsed.email?.toLowerCase() || u.id === parsed.id);
+        const user = this.resolveLiveUser(parsed);
         if (user) {
           if (user.status !== 'Active') {
             localStorage.removeItem('nexus_pos_user');
@@ -2262,23 +2262,25 @@ class NexusApp {
   }
 
   async quickLogin(roleName) {
-    const term = roleName?.toLowerCase();
+    const term = (roleName || '').toLowerCase().trim();
+    const users = (this.data.users || []).filter(u => u && u.status === 'Active');
     let user = null;
     if (term === 'cajero') {
-      user = this.data.users.find(u => (u.id === 'USR-003' || u.email === 'javier@nexuspos.io') && u.status === 'Active');
+      user = users.find(u => (u.role || '').toLowerCase().includes('cajer'));
     } else if (term === 'admin') {
-      user = this.data.users.find(u => (u.id === 'USR-002' || u.email === 'elena@nexuspos.io') && u.status === 'Active');
-    } else if (term?.includes('super')) {
-      user = this.data.users.find(u => (u.id === 'USR-001' || u.email === 'carlos@nexuspos.io') && u.status === 'Active');
+      user = users.find(u => {
+        const r = (u.role || '').toLowerCase();
+        return !r.includes('super') && (r.includes('admin') || r.includes('gerente'));
+      });
+    } else if (term.includes('super')) {
+      user = users.find(u => (u.role || '').toLowerCase().includes('super'));
     }
-    if (!user) {
-      user = this.data.users.find(u => 
-        u.status === 'Active' && (
-          u.role?.toLowerCase() === term || 
-          u.role?.toLowerCase().includes(term) ||
-          u.name?.toLowerCase().includes(term) ||
-          u.email?.toLowerCase().includes(term)
-        )
+    if (!user && term) {
+      user = users.find(u =>
+        (u.role || '').toLowerCase() === term ||
+        (u.role || '').toLowerCase().includes(term) ||
+        (u.name || '').toLowerCase().includes(term) ||
+        (u.email || '').toLowerCase().includes(term)
       );
     }
 
@@ -2301,6 +2303,7 @@ class NexusApp {
     }
 
     this.updateUIForRole();
+    this.enforceAuthorizedView();
     this.renderCashStatusIndicator();
     this.attachGlobalNumberMasks();
     this.showToast(`¡Bienvenido, ${user.name}! Sesión iniciada como ${user.role}.`, 'success');
@@ -2339,16 +2342,36 @@ class NexusApp {
     this.showToast('Sesión cerrada correctamente', 'info');
   }
 
+  resolveLiveUser(sessionUser = this.currentUser) {
+    if (!sessionUser) return null;
+    if (this._isGhost(sessionUser)) return sessionUser;
+    const users = Array.isArray(this.data?.users) ? this.data.users : [];
+    if (sessionUser.id) {
+      const byId = users.find(u => u && String(u.id) === String(sessionUser.id));
+      if (byId) return byId;
+    }
+    if (sessionUser.name) {
+      const targetName = String(sessionUser.name).trim().toLowerCase();
+      const byName = users.find(u => u && String(u.name || '').trim().toLowerCase() === targetName);
+      if (byName) return byName;
+    }
+    if (sessionUser.email) {
+      const targetEmail = String(sessionUser.email).trim().toLowerCase();
+      const byEmail = users.find(u => u && String(u.email || '').trim().toLowerCase() === targetEmail);
+      if (byEmail) return byEmail;
+    }
+    return sessionUser;
+  }
+
   hasPermission(parentViewId, subViewId) {
     if (!this.currentUser) return false;
-    const liveUser = (!this._isGhost(this.currentUser) && Array.isArray(this.data?.users))
-      ? (this.data.users.find(u => u.id === this.currentUser.id || (u.email && this.currentUser.email && u.email.toLowerCase() === this.currentUser.email.toLowerCase())) || this.currentUser)
-      : this.currentUser;
+    const liveUser = this.resolveLiveUser(this.currentUser);
     const userRole = liveUser.role || '';
     if (userRole === 'Super Admin' || userRole.toLowerCase().includes('super')) return true;
 
-    // Cashier always has access to POS screen
-    if (parentViewId === 'pos' && !subViewId && userRole.toLowerCase().includes('cajer')) {
+    const hasExplicitCustom = Array.isArray(liveUser.customPermissions) && liveUser.customPermissions.length > 0;
+    // Cashier always has access to POS screen unless custom granular permissions explicitly restrict modules
+    if (!hasExplicitCustom && parentViewId === 'pos' && !subViewId && userRole.toLowerCase().includes('cajer')) {
       return true;
     }
 
@@ -2432,8 +2455,9 @@ class NexusApp {
 
   canPerformAction(action, entity) {
     if (!this.currentUser) return false;
-    const role = (this.currentUser.role || '').toLowerCase();
-    if (this.currentUser.role === 'Super Admin' || role.includes('super')) return true;
+    const liveUser = this.resolveLiveUser(this.currentUser);
+    const role = (liveUser.role || '').toLowerCase();
+    if (liveUser.role === 'Super Admin' || role.includes('super')) return true;
 
     // Role and permission profile management is strictly Super Admin
     if (action === 'manage_roles' || entity === 'profile') {
@@ -2446,8 +2470,8 @@ class NexusApp {
     }
 
     // Check custom granular permissions if assigned to this specific user (overrides default role restrictions)
-    if (this.currentUser.customPermissions && Array.isArray(this.currentUser.customPermissions)) {
-      const perms = this.currentUser.customPermissions;
+    if (liveUser.customPermissions && Array.isArray(liveUser.customPermissions)) {
+      const perms = liveUser.customPermissions;
       if (perms.includes('*')) return true;
       const entityModuleMap = {
         category: 'categorias',
@@ -2672,8 +2696,8 @@ class NexusApp {
     if (!this.currentUser) return;
     // Sync currentUser with latest user record in this.data.users (unless ghost session)
     if (!this._isGhost(this.currentUser) && Array.isArray(this.data?.users)) {
-      const freshUser = this.data.users.find(u => u.id === this.currentUser.id || (u.email && this.currentUser.email && u.email.toLowerCase() === this.currentUser.email.toLowerCase()));
-      if (freshUser) {
+      const freshUser = this.resolveLiveUser(this.currentUser);
+      if (freshUser && freshUser !== this.currentUser) {
         this.currentUser = freshUser;
         try { localStorage.setItem('nexus_pos_user', JSON.stringify(freshUser)); } catch (e) {}
       }
