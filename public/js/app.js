@@ -1940,6 +1940,13 @@ class NexusApp {
             this.data = Object.assign({}, INITIAL_DATA, remote);
             this.sanitizeLoadedData();
             this.captureSyncBaseline(this.data);
+            if (Array.isArray(this.cart) && this.cart.length > 0 && Array.isArray(this.data.products)) {
+              this.cart.forEach(item => {
+                if (!item || !item.product) return;
+                const freshProd = this.data.products.find(p => p && String(p.id) === String(item.product.id));
+                if (freshProd) item.product = freshProd;
+              });
+            }
             try {
               localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
             } catch (_) {}
@@ -10363,7 +10370,25 @@ class NexusApp {
           : Math.round((Number(prod.stock) || 0) + unitsToAdd);
         const minStock = Number(prod.minStock) || 1;
         prod.status = prod.stock > minStock ? 'active' : (prod.stock > 0 ? 'low_stock' : 'out_of_stock');
-        prod.sold30d = Math.max(0, (Number(prod.sold30d) || 0) - unitsToAdd);
+        prod.sold30d = Math.round(Math.max(0, (Number(prod.sold30d) || 0) - unitsToAdd) * 100) / 100;
+
+        if (prod.monthlySales && typeof prod.monthlySales === 'object') {
+          const txDateObj = this.parseDateSafe ? this.parseDateSafe(tx.date) : null;
+          if (txDateObj) {
+            const mKey = `${txDateObj.getFullYear()}-${String(txDateObj.getMonth() + 1).padStart(2, '0')}`;
+            const dKey = String(txDateObj.getDate());
+            if (prod.monthlySales[mKey] && prod.monthlySales[mKey][dKey] !== undefined) {
+              const remDay = Math.round(Math.max(0, (Number(prod.monthlySales[mKey][dKey]) || 0) - unitsToAdd) * 100) / 100;
+              if (remDay <= 0) {
+                delete prod.monthlySales[mKey][dKey];
+              } else {
+                prod.monthlySales[mKey][dKey] = remDay;
+              }
+            }
+          }
+        }
+        if (!this._manualStockOverrideIds) this._manualStockOverrideIds = new Set();
+        this._manualStockOverrideIds.add(String(prod.id));
 
         restoredNames.push(`${prod.name} (SKU: ${prod.sku || prod.id})`);
       } else {
@@ -10460,12 +10485,20 @@ class NexusApp {
     } else if (payMethod.includes('separe')) {
       // Plan separe
       const separeAbono = Number(tx.separeAbono) || 0;
-      if (separeAbono > 0 && this.data.cashShiftLog) {
-        this.data.cashShiftLog.cashSales = Math.round(Math.max(0, (Number(this.data.cashShiftLog.cashSales) || 0) - separeAbono) * 100) / 100;
-        this.data.cashShiftLog.expectedCashInDrawer = Math.round(Math.max(0, (Number(this.data.cashShiftLog.expectedCashInDrawer) || 0) - separeAbono) * 100) / 100;
+      if (separeAbono > 0) {
+        const cust = (this.data.customers || []).find(c => c.name === tx.customer);
+        const sepPending = tx.separePending !== undefined ? Number(tx.separePending) : Math.max(0, grandTotal - separeAbono);
+        if (cust && sepPending > 0) {
+          cust.creditBalance = Math.round(Math.max(0, (Number(cust.creditBalance) || 0) - sepPending) * 100) / 100;
+        }
+        if (this.data.cashShiftLog) {
+          this.data.cashShiftLog.cashSales = Math.round(Math.max(0, (Number(this.data.cashShiftLog.cashSales) || 0) - separeAbono) * 100) / 100;
+          this.data.cashShiftLog.expectedCashInDrawer = Math.round(Math.max(0, (Number(this.data.cashShiftLog.expectedCashInDrawer) || 0) - separeAbono) * 100) / 100;
+        }
       }
       if (Array.isArray(this.data.customerCredits)) {
-        const sep = this.data.customerCredits.find(c => c.customer === tx.customer && c.status === 'Plan Separe');
+        const sep = this.data.customerCredits.find(c => c.customer === tx.customer && c.status === 'Plan Separe' && Number(c.totalGranted) === grandTotal)
+          || this.data.customerCredits.find(c => c.customer === tx.customer && c.status === 'Plan Separe');
         if (sep) {
           sep.status = 'Anulado';
           sep.currentBalance = 0;
@@ -26556,6 +26589,11 @@ class NexusApp {
       this.showToast(`La cantidad supera el stock disponible (${maxStock} ${unit})`, 'warning');
       return;
     }
+    if (isUnitWithWeight && qty < pWeight * 0.85) {
+      if (!confirm(`⚠️ Atención: "${p.name}" está configurado por UNIDADES (${pWeight} g/u).\n\nAunque factures ${qty} g, el inventario descontará 1 pieza completa (${pWeight} g) y si solo queda 1 pasará a Agotado.\n\n¿Deseas continuar? (Si vendes fracciones de gramos, cámbialo a tipo "Pesaje" en Productos)`)) {
+        return;
+      }
+    }
     if (isNaN(price) || price < 0) {
       this.showToast('Ingrese un precio de venta válido', 'warning');
       return;
@@ -26675,6 +26713,12 @@ class NexusApp {
       if (val > maxStock) {
         this.showToast(`Ajustado al máximo disponible: ${maxStock} ${unit}`, 'warning');
         val = maxStock;
+      }
+      if (isUnitWithWeight && val < pWeight * 0.85) {
+        if (!confirm(`⚠️ Atención: "${cartItem.product.name}" está configurado por UNIDADES (${pWeight} g/u).\n\nAunque factures ${val} g, el inventario descontará 1 pieza completa (${pWeight} g) y si solo queda 1 pasará a Agotado.\n\n¿Deseas continuar?`)) {
+          this.renderCart();
+          return;
+        }
       }
       cartItem.qty = Math.round(val * 100) / 100;
     }
@@ -26812,6 +26856,7 @@ class NexusApp {
     if (subtotalEl) subtotalEl.innerText = this.formatCurrency(subtotal);
     if (taxEl) taxEl.innerText = this.formatCurrency(tax);
     if (totalEl) totalEl.innerText = this.formatCurrency(grandTotal);
+    this.attachGlobalNumberMasks();
   }
 
   renderCheckoutSummary() {
@@ -27668,6 +27713,40 @@ class NexusApp {
     const currentDay = now.getDate();
     const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
+    // 6. Verificar existencias reales antes de descontar (protege si otra caja vendió mientras tanto)
+    for (const cartItem of this.cart) {
+      const p = (this.data.products || []).find(prod => prod && String(prod.id) === String(cartItem.product?.id));
+      if (!p) {
+        this.showToast(`Producto no encontrado en inventario: "${cartItem.product?.name || ''}".`, 'danger');
+        return;
+      }
+      cartItem.product = p;
+      const soldQty = this.parseCleanNumber(cartItem.qty);
+      const isPesaje = (p.measureType || 'Pesaje') === 'Pesaje';
+      const pWeight = parseFloat(String(p.pieceWeight !== undefined && p.pieceWeight !== null ? p.pieceWeight : (p.weight || 0)).replace(',', '.')) || 0;
+      const isUnitWithWeight = !isPesaje && pWeight > 0;
+      const currentStockNum = parseFloat(String(p.stock ?? 0).replace(',', '.')) || 0;
+      if (currentStockNum <= 0) {
+        this.showToast(`"${p.name}" (SKU: ${p.sku || p.id}) ya no tiene stock disponible.`, 'danger');
+        this.renderPOSProducts();
+        return;
+      }
+      if (isPesaje) {
+        if (soldQty > currentStockNum + 0.004) {
+          this.showToast(`Stock insuficiente para "${p.name}": intentas vender ${soldQty} g pero solo quedan ${currentStockNum} g.`, 'warning');
+          this.renderPOSProducts();
+          return;
+        }
+      } else {
+        const unitsNeeded = isUnitWithWeight ? Math.max(1, Math.round(soldQty / pWeight)) : Math.max(1, Math.round(soldQty));
+        if (unitsNeeded > Math.round(currentStockNum)) {
+          this.showToast(`Stock insuficiente para "${p.name}": intentas vender ${unitsNeeded} u. pero solo quedan ${Math.round(currentStockNum)} u.`, 'warning');
+          this.renderPOSProducts();
+          return;
+        }
+      }
+    }
+
     this.cart.forEach(cartItem => {
       const p = this.data.products.find(prod => String(prod.id) === String(cartItem.product.id));
       if (p) {
@@ -27829,6 +27908,8 @@ class NexusApp {
       targetAccount: targetAccount || undefined,
       voucher: voucher || undefined,
       mixedPayments: mixedPaymentsData || undefined,
+      separeAbono: this.selectedPayMethod === 'separe' ? separeAbono : undefined,
+      separePending: this.selectedPayMethod === 'separe' ? separePending : undefined,
       cashier: this.currentUser?.name || this.data.store?.cashier || "Cajero",
       status: "completed"
     };
