@@ -10484,25 +10484,25 @@ class NexusApp {
       }
     } else if (payMethod.includes('separe')) {
       // Plan separe
+      const sep = Array.isArray(this.data.customerCredits)
+        ? (this.data.customerCredits.find(c => c.customer === tx.customer && c.status === 'Plan Separe' && Number(c.totalGranted) === grandTotal)
+          || this.data.customerCredits.find(c => c.customer === tx.customer && c.status === 'Plan Separe'))
+        : null;
       const separeAbono = Number(tx.separeAbono) || 0;
-      if (separeAbono > 0) {
-        const cust = (this.data.customers || []).find(c => c.name === tx.customer);
-        const sepPending = tx.separePending !== undefined ? Number(tx.separePending) : Math.max(0, grandTotal - separeAbono);
-        if (cust && sepPending > 0) {
-          cust.creditBalance = Math.round(Math.max(0, (Number(cust.creditBalance) || 0) - sepPending) * 100) / 100;
-        }
-        if (this.data.cashShiftLog) {
-          this.data.cashShiftLog.cashSales = Math.round(Math.max(0, (Number(this.data.cashShiftLog.cashSales) || 0) - separeAbono) * 100) / 100;
-          this.data.cashShiftLog.expectedCashInDrawer = Math.round(Math.max(0, (Number(this.data.cashShiftLog.expectedCashInDrawer) || 0) - separeAbono) * 100) / 100;
-        }
+      const sepPending = tx.separePending !== undefined
+        ? Number(tx.separePending)
+        : (sep ? Number(sep.currentBalance) || 0 : Math.max(0, grandTotal - separeAbono));
+      const cust = (this.data.customers || []).find(c => c.name === tx.customer);
+      if (cust && sepPending > 0) {
+        cust.creditBalance = Math.round(Math.max(0, (Number(cust.creditBalance) || 0) - sepPending) * 100) / 100;
       }
-      if (Array.isArray(this.data.customerCredits)) {
-        const sep = this.data.customerCredits.find(c => c.customer === tx.customer && c.status === 'Plan Separe' && Number(c.totalGranted) === grandTotal)
-          || this.data.customerCredits.find(c => c.customer === tx.customer && c.status === 'Plan Separe');
-        if (sep) {
-          sep.status = 'Anulado';
-          sep.currentBalance = 0;
-        }
+      if (separeAbono > 0 && this.data.cashShiftLog) {
+        this.data.cashShiftLog.cashSales = Math.round(Math.max(0, (Number(this.data.cashShiftLog.cashSales) || 0) - separeAbono) * 100) / 100;
+        this.data.cashShiftLog.expectedCashInDrawer = Math.round(Math.max(0, (Number(this.data.cashShiftLog.expectedCashInDrawer) || 0) - separeAbono) * 100) / 100;
+      }
+      if (sep) {
+        sep.status = 'Anulado';
+        sep.currentBalance = 0;
       }
     }
 
@@ -12750,6 +12750,14 @@ class NexusApp {
           salesTarjeta += amt;
         } else if (m.includes('transfer') || m.includes('banco') || m.includes('cta')) {
           salesTransferencia += amt;
+        } else if (m.includes('separe')) {
+          const abono = Math.round(Number(t.separeAbono) || 0);
+          if (abono > 0) {
+            salesEfectivo += abono;
+            salesCredito += Math.max(0, amt - abono);
+          } else {
+            salesOtros += amt;
+          }
         } else if (m.includes('crédito') || m.includes('credito')) {
           salesCredito += amt;
         } else {
