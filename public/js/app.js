@@ -5053,14 +5053,16 @@ class NexusApp {
     if (suppSelect) {
       const suppliers = (this.data.suppliers || []).filter(s => s && s.name && s.name.toLowerCase() !== 'proveedor general');
       const currentSupp = (po.supplier || '').trim();
-      const hasCurrentInList = !currentSupp || currentSupp.toLowerCase() === 'proveedor general' ||
-        suppliers.some(s => s.name.toLowerCase().trim() === currentSupp.toLowerCase());
+      const matchedSupp = currentSupp && currentSupp.toLowerCase() !== 'proveedor general'
+        ? suppliers.find(s => s.name.toLowerCase().trim() === currentSupp.toLowerCase())
+        : null;
+      const hasCurrentInList = !currentSupp || currentSupp.toLowerCase() === 'proveedor general' || Boolean(matchedSupp);
       suppSelect.innerHTML = `
         <option value="">Proveedor General</option>
         ${suppliers.map(s => `<option value="${this.escapeHtml(s.name)}">${this.escapeHtml(s.name)}</option>`).join('')}
         ${!hasCurrentInList ? `<option value="${this.escapeHtml(currentSupp)}">${this.escapeHtml(currentSupp)}</option>` : ''}
       `;
-      suppSelect.value = (!currentSupp || currentSupp.toLowerCase() === 'proveedor general') ? '' : currentSupp;
+      suppSelect.value = (!currentSupp || currentSupp.toLowerCase() === 'proveedor general') ? '' : (matchedSupp ? matchedSupp.name : currentSupp);
     }
 
     let linkedProd = null;
@@ -5069,10 +5071,17 @@ class NexusApp {
     }
     if (!linkedProd && po.productSku) {
       const cleanSku = String(po.productSku).trim().toLowerCase();
-      linkedProd = (this.data.products || []).find(p => p && String(p.sku || '').trim().toLowerCase() === cleanSku);
+      const cleanName = String(po.productName || '').trim().toLowerCase();
+      if (cleanSku === 'bl' && cleanName) {
+        linkedProd = (this.data.products || []).find(p => p && String(p.sku || '').trim().toLowerCase() === 'bl' && String(p.name || '').trim().toLowerCase() === cleanName);
+      } else {
+        linkedProd = (this.data.products || []).find(p => p && String(p.sku || '').trim().toLowerCase() === cleanSku);
+      }
     }
 
-    const resolvedCatId = po.category || linkedProd?.category || (this.data.categories?.[0]?.id || '');
+    const rawCat = String(po.category || linkedProd?.category || po.categoryName || '').trim();
+    const matchedCat = (this.data.categories || []).find(c => c && (c.id === rawCat || (c.name || '').toLowerCase() === rawCat.toLowerCase()));
+    const resolvedCatId = matchedCat ? matchedCat.id : (this.data.categories?.[0]?.id || '');
     const qtyVal = po.quantity !== undefined ? po.quantity : (po.itemsCount || 1);
     const totalGramsVal = Number(po.totalGrams) || 0;
     const resolvedMeasure = po.measureType || linkedProd?.measureType || ((totalGramsVal > 0 && Number(qtyVal) === totalGramsVal) ? 'Pesaje' : 'Unidades');
@@ -5103,7 +5112,7 @@ class NexusApp {
     if (elDate) elDate.value = (po.date && /^\d{4}-\d{2}-\d{2}$/.test(po.date)) ? po.date : new Date().toISOString().slice(0, 10);
 
     const isPesaje = resolvedMeasure === 'Pesaje';
-    if (elQty) elQty.value = this.formatNumberWithCommas(qtyVal, isPesaje);
+    if (elQty) elQty.value = this.formatNumberWithCommas(qtyVal, isPesaje || (Number(qtyVal) % 1 !== 0));
     if (elCost) elCost.value = this.formatNumberWithCommas(po.unitCost || 0);
     if (elGrams) elGrams.value = (!isPesaje && resolvedPieceWeight > 0) ? this.formatNumberWithCommas(resolvedPieceWeight, true) : '';
 
@@ -5111,12 +5120,14 @@ class NexusApp {
       elStatus.value = po.paymentStatus === 'Pendiente' ? 'Pendiente' : 'Pagado Total';
     }
     if (elMethod) {
+      Array.from(elMethod.querySelectorAll('option[data-dynamic="1"]')).forEach(opt => opt.remove());
       const m = po.paymentMethod || 'Efectivo';
       const hasOpt = Array.from(elMethod.options).some(o => o.value === m);
       if (!hasOpt && m && m !== 'Crédito Proveedor') {
         const opt = document.createElement('option');
         opt.value = m;
         opt.textContent = m;
+        opt.dataset.dynamic = '1';
         elMethod.appendChild(opt);
       }
       elMethod.value = (m === 'Crédito Proveedor') ? 'Transferencia Bancaria' : (m || 'Efectivo');
@@ -5335,6 +5346,8 @@ class NexusApp {
 
       const oldQty = Number(po.quantity !== undefined ? po.quantity : (po.itemsCount || 1)) || 0;
       const oldUnitCost = Number(po.unitCost) || 0;
+      const oldTotalGrams = Number(po.totalGrams) || 0;
+      const oldProdPieceWeight = Number(oldProd?.pieceWeight !== undefined ? oldProd.pieceWeight : oldProd?.weight) || Number(po.productGrams) || 0;
       const oldTotalCost = Number(po.total) || 0;
       const oldPaidAmount = Number(po.paidAmount) || 0;
       const oldSupplier = po.supplier || 'Proveedor General';
@@ -5366,7 +5379,13 @@ class NexusApp {
       // Verificar si hay abonos parciales vinculados a esta orden
       const relatedAbonos = (this.data.abonosCompras || []).filter(ab => ab && ab.poId === po.id);
       const relatedAbonosSum = Math.round(relatedAbonos.reduce((s, ab) => s + (Number(ab.amount) || 0), 0) * 100) / 100;
-      const mustClearAbonos = relatedAbonos.length > 0 && (newIsPaid || oldSuppNorm !== newSuppNorm || newTotalCost < relatedAbonosSum - 0.01);
+      const paymentMethodChanged = newPaymentMethod.toLowerCase().trim() !== oldPaymentMethod.toLowerCase().trim();
+      const totalChanged = Math.abs(newTotalCost - oldTotalCost) > 0.01;
+      const mustClearAbonos = relatedAbonos.length > 0 && (
+        oldSuppNorm !== newSuppNorm ||
+        newTotalCost < relatedAbonosSum - 0.01 ||
+        (newIsPaid && (oldPaymentStatus !== 'Pagado Total' || totalChanged || paymentMethodChanged))
+      );
       if (mustClearAbonos) {
         if (!confirm(`Esta orden tiene ${relatedAbonos.length} abono(s) por ${this.formatCurrency(relatedAbonosSum)}. Al aplicar este cambio se anularán esos abonos (reintegrando efectivo si aplica). ¿Continuar?`)) {
           return;
@@ -5390,13 +5409,30 @@ class NexusApp {
         if (newUnitCost > 0) {
           if (otherStock <= 0.001) {
             oldProd.cost = newUnitCost;
-          } else if (newUnitCost !== oldUnitCost || newQty !== oldQty) {
-            const priorVal = Math.max(0, (curStock * curProdCost) - (oldQty * oldUnitCost));
-            const priorAvg = priorVal / otherStock;
-            const denom = otherStock + newQty;
-            oldProd.cost = (priorAvg > 0 && denom > 0)
-              ? Math.round(((priorVal + newQty * newUnitCost) / denom) * 100) / 100
-              : newUnitCost;
+          } else if (newUnitCost !== oldUnitCost || newQty !== oldQty || newTotalGrams !== oldTotalGrams) {
+            if (newIsPesaje || newIsExtras || (newPieceWeight <= 0 && oldProdPieceWeight <= 0)) {
+              const priorVal = Math.max(0, (curStock * curProdCost) - (oldQty * oldUnitCost));
+              const priorAvg = priorVal / otherStock;
+              const denom = otherStock + newQty;
+              oldProd.cost = (priorAvg > 0 && denom > 0)
+                ? Math.round(((priorVal + newQty * newUnitCost) / denom) * 100) / 100
+                : newUnitCost;
+            } else {
+              const effCurWeight = oldProdPieceWeight || newPieceWeight || 1;
+              const effOldPoGrams = oldTotalGrams > 0 ? oldTotalGrams : (oldQty * effCurWeight);
+              const effNewPoGrams = newTotalGrams > 0 ? newTotalGrams : (newQty * (newPieceWeight || effCurWeight));
+              const effOtherGrams = Math.max(0, (curStock * effCurWeight) - effOldPoGrams);
+              if (effOtherGrams <= 0.001) {
+                oldProd.cost = newUnitCost;
+              } else {
+                const priorVal = Math.max(0, (curStock * effCurWeight * curProdCost) - (effOldPoGrams * oldUnitCost));
+                const priorAvg = priorVal / effOtherGrams;
+                const denomGrams = effOtherGrams + effNewPoGrams;
+                oldProd.cost = (priorAvg > 0 && denomGrams > 0)
+                  ? Math.round(((priorVal + effNewPoGrams * newUnitCost) / denomGrams) * 100) / 100
+                  : newUnitCost;
+              }
+            }
           }
         }
 
@@ -5457,9 +5493,19 @@ class NexusApp {
         } else {
           const curTgtStock = this.parseCleanNumber(targetProd.stock) || 0;
           const oldTgtCost = this.parseCleanNumber(targetProd.cost) || 0;
+          const oldTgtPieceWeight = this.parseCleanNumber(targetProd.pieceWeight !== undefined ? targetProd.pieceWeight : targetProd.weight) || 0;
           if (newUnitCost > 0) {
             if (curTgtStock > 0 && oldTgtCost > 0) {
-              targetProd.cost = Math.round(((curTgtStock * oldTgtCost + newQty * newUnitCost) / (curTgtStock + newQty)) * 100) / 100;
+              if (newIsPesaje || newIsExtras || (newPieceWeight <= 0 && oldTgtPieceWeight <= 0)) {
+                targetProd.cost = Math.round(((curTgtStock * oldTgtCost + newQty * newUnitCost) / (curTgtStock + newQty)) * 100) / 100;
+              } else {
+                const effOldGrams = curTgtStock * (oldTgtPieceWeight || newPieceWeight);
+                const effNewGrams = newQty * (newPieceWeight || oldTgtPieceWeight);
+                const totalGramsAfter = effOldGrams + effNewGrams;
+                targetProd.cost = totalGramsAfter > 0
+                  ? Math.round(((effOldGrams * oldTgtCost + effNewGrams * newUnitCost) / totalGramsAfter) * 100) / 100
+                  : newUnitCost;
+              }
             } else {
               targetProd.cost = newUnitCost;
             }
@@ -5470,7 +5516,7 @@ class NexusApp {
           targetProd.category = newCatObj.id;
           targetProd.categoryName = newCatObj.name;
           targetProd.isExtra = newIsExtras;
-          if (newIsUnidades && !newIsExtras && newPieceWeight > 0 && curTgtStock <= 0) {
+          if (newIsUnidades && !newIsExtras && newPieceWeight > 0 && (curTgtStock <= 0 || oldTgtPieceWeight <= 0)) {
             targetProd.pieceWeight = newPieceWeight;
             targetProd.weight = newPieceWeight;
           }
@@ -5564,7 +5610,10 @@ class NexusApp {
         po.paymentStatus = 'Pagado Total';
         po.paymentMethod = newPaymentMethod;
         po.paidAmount = newTotalCost;
-        po.deductedFromDrawer = newPaymentMethod.toLowerCase().includes('efectivo') || newPaymentMethod.toLowerCase().includes('caja');
+        // Si conserva abonos vinculados (p.ej. orden saldada previamente vía Pagar), el egreso ya figura en abonosCompras
+        po.deductedFromDrawer = (relatedAbonos.length > 0 && !mustClearAbonos)
+          ? false
+          : (newPaymentMethod.toLowerCase().includes('efectivo') || newPaymentMethod.toLowerCase().includes('caja'));
       } else {
         const newUnpaid = Math.max(0, Math.round((newTotalCost - keptAbonosSum) * 100) / 100);
         po.paymentStatus = newUnpaid <= 0 ? 'Pagado Total' : 'Pendiente';
@@ -11623,6 +11672,9 @@ class NexusApp {
 
     // Si se paga en efectivo de caja, reflejar en el arqueo y registrar abono por el saldo restante
     const isCash = (po.paymentMethod || '').toLowerCase().includes('efectivo');
+    if (remainingToPay > 0) {
+      po.deductedFromDrawer = false;
+    }
     if (isCash && remainingToPay > 0) {
       if (!this.data.cashShiftLog) {
         this.data.cashShiftLog = { openingCash: 0, cashSales: 0, cashExpenses: 0, expectedCashInDrawer: 0, status: 'Abierto' };
@@ -13959,8 +14011,16 @@ class NexusApp {
 
     // 3. Compras de Mercancía en Efectivo
     (this.data.purchases || []).forEach(po => {
+      if (!po || po.deductedFromDrawer === false) return;
       const isCash = (po.paymentMethod || '').toLowerCase().includes('efectivo') || (po.paymentMethod || '').toLowerCase().includes('caja');
-      if (isCash && matchesShift(po.date, po.time, po.shiftId, po.timestamp, po.closedShiftId)) {
+      if (!isCash) return;
+      if (po.paymentStatus !== 'Pagado Total' && po.deductedFromDrawer !== true) return;
+      // Evitar doble conteo si el pago en efectivo de esta OC ya quedó registrado en abonosCompras
+      const hasCashAbonoForPo = po.deductedFromDrawer !== true && (this.data.abonosCompras || []).some(a =>
+        a && a.poId === po.id && ((a.method || '').toLowerCase().includes('efectivo') || (a.method || '').toLowerCase().includes('caja'))
+      );
+      if (hasCashAbonoForPo) return;
+      if (matchesShift(po.date, po.time, po.shiftId, po.timestamp, po.closedShiftId)) {
         items.push({
           id: po.id,
           date: po.date,
