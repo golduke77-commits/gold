@@ -297,6 +297,7 @@ class NexusApp {
       'pos-add-custom-price-input',
       'pos-add-total-sale-input',
       'po-unit-cost',
+      'edit-po-unit-cost',
       'cat-cost-input',
       'edit-cat-cost-input',
       'cat-units-input',
@@ -339,6 +340,8 @@ class NexusApp {
       'pos-add-qty-input',
       'po-quantity',
       'po-product-grams',
+      'edit-po-quantity',
+      'edit-po-product-grams',
       'cat-grams-input',
       'edit-cat-grams-input'
     ];
@@ -5005,6 +5008,687 @@ class NexusApp {
     }
   }
 
+  recomputeGlobalAvgCostKpis() {
+    if (!this.data || !Array.isArray(this.data.products)) return;
+    if (!this.data.kpis) this.data.kpis = {};
+    this.data.kpis.skusCount = this.data.products.length;
+    this.data.kpis.inventoryValue = Math.round(this.data.products.reduce((acc, p) => acc + (this.getProductTotalCost(p) || 0), 0) * 100) / 100;
+    this.syncAllCategoryGrams();
+
+    let totalGramPool = 0;
+    let totalGramCostPool = 0;
+    this.data.products.forEach(p => {
+      const g = this.getGramsFromProduct(p) || 0;
+      const costPerG = parseFloat(String(p?.cost || 0).replace(',', '.')) || 0;
+      if (g > 0) {
+        totalGramPool += g;
+        if (costPerG > 0) {
+          totalGramCostPool += g * costPerG;
+        }
+      }
+    });
+    this.data.kpis.avgCostGrams = Math.round(totalGramPool * 100) / 100;
+    this.data.kpis.avgCostPerGram = totalGramPool > 0 ? Math.round(totalGramCostPool / totalGramPool) : 0;
+  }
+
+  openEditPurchaseModal(poId) {
+    if (!this.isAdminUser() && !this.canPerformAction('edit', 'purchase')) {
+      this.showToast('Acceso Denegado: Tu rol no tiene permisos para editar órdenes de compra.', 'danger');
+      return;
+    }
+    const po = (this.data.purchases || []).find(p => p && p.id === poId);
+    if (!po) {
+      this.showToast(`Orden de compra #${poId} no encontrada.`, 'warning');
+      return;
+    }
+
+    const catSelect = document.getElementById('edit-po-category-select');
+    if (catSelect && Array.isArray(this.data.categories)) {
+      catSelect.innerHTML = this.data.categories.map(c =>
+        `<option value="${this.escapeHtml(c.id)}">${this.escapeHtml(c.name)}</option>`
+      ).join('');
+    }
+
+    const suppSelect = document.getElementById('edit-po-supp-select');
+    if (suppSelect) {
+      const suppliers = (this.data.suppliers || []).filter(s => s && s.name && s.name.toLowerCase() !== 'proveedor general');
+      const currentSupp = (po.supplier || '').trim();
+      const hasCurrentInList = !currentSupp || currentSupp.toLowerCase() === 'proveedor general' ||
+        suppliers.some(s => s.name.toLowerCase().trim() === currentSupp.toLowerCase());
+      suppSelect.innerHTML = `
+        <option value="">Proveedor General</option>
+        ${suppliers.map(s => `<option value="${this.escapeHtml(s.name)}">${this.escapeHtml(s.name)}</option>`).join('')}
+        ${!hasCurrentInList ? `<option value="${this.escapeHtml(currentSupp)}">${this.escapeHtml(currentSupp)}</option>` : ''}
+      `;
+      suppSelect.value = (!currentSupp || currentSupp.toLowerCase() === 'proveedor general') ? '' : currentSupp;
+    }
+
+    let linkedProd = null;
+    if (po.productId) {
+      linkedProd = (this.data.products || []).find(p => p && String(p.id) === String(po.productId));
+    }
+    if (!linkedProd && po.productSku) {
+      const cleanSku = String(po.productSku).trim().toLowerCase();
+      linkedProd = (this.data.products || []).find(p => p && String(p.sku || '').trim().toLowerCase() === cleanSku);
+    }
+
+    const resolvedCatId = po.category || linkedProd?.category || (this.data.categories?.[0]?.id || '');
+    const qtyVal = po.quantity !== undefined ? po.quantity : (po.itemsCount || 1);
+    const totalGramsVal = Number(po.totalGrams) || 0;
+    const resolvedMeasure = po.measureType || linkedProd?.measureType || ((totalGramsVal > 0 && Number(qtyVal) === totalGramsVal) ? 'Pesaje' : 'Unidades');
+    const resolvedPieceWeight = Number(po.productGrams) || Number(linkedProd?.pieceWeight || linkedProd?.weight) || 0;
+
+    const elId = document.getElementById('edit-po-id');
+    const elTitle = document.getElementById('edit-purchase-modal-title');
+    const elCtx = document.getElementById('edit-po-context-info');
+    const elName = document.getElementById('edit-po-product-name');
+    const elSku = document.getElementById('edit-po-product-sku');
+    const elMeasure = document.getElementById('edit-po-measure-type');
+    const elDate = document.getElementById('edit-po-date');
+    const elQty = document.getElementById('edit-po-quantity');
+    const elCost = document.getElementById('edit-po-unit-cost');
+    const elGrams = document.getElementById('edit-po-product-grams');
+    const elStatus = document.getElementById('edit-po-payment-status');
+    const elMethod = document.getElementById('edit-po-payment-method');
+
+    if (elId) elId.value = po.id;
+    if (elTitle) elTitle.textContent = `✏️ Editar Orden ${po.id}`;
+    if (elCtx) {
+      elCtx.textContent = `Editando ${po.id} · Original: ${this.formatCurrency(po.total || 0)} (${po.paymentStatus || 'Pagado Total'} - ${po.paymentMethod || 'Efectivo'})`;
+    }
+    if (elName) elName.value = po.productName || linkedProd?.name || '';
+    if (catSelect && resolvedCatId) catSelect.value = resolvedCatId;
+    if (elSku) elSku.value = po.productSku || linkedProd?.sku || '';
+    if (elMeasure) elMeasure.value = resolvedMeasure;
+    if (elDate) elDate.value = (po.date && /^\d{4}-\d{2}-\d{2}$/.test(po.date)) ? po.date : new Date().toISOString().slice(0, 10);
+
+    const isPesaje = resolvedMeasure === 'Pesaje';
+    if (elQty) elQty.value = this.formatNumberWithCommas(qtyVal, isPesaje);
+    if (elCost) elCost.value = this.formatNumberWithCommas(po.unitCost || 0);
+    if (elGrams) elGrams.value = (!isPesaje && resolvedPieceWeight > 0) ? this.formatNumberWithCommas(resolvedPieceWeight, true) : '';
+
+    if (elStatus) {
+      elStatus.value = po.paymentStatus === 'Pendiente' ? 'Pendiente' : 'Pagado Total';
+    }
+    if (elMethod) {
+      const m = po.paymentMethod || 'Efectivo';
+      const hasOpt = Array.from(elMethod.options).some(o => o.value === m);
+      if (!hasOpt && m && m !== 'Crédito Proveedor') {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = m;
+        elMethod.appendChild(opt);
+      }
+      elMethod.value = (m === 'Crédito Proveedor') ? 'Transferencia Bancaria' : (m || 'Efectivo');
+    }
+
+    this.onEditPurchaseMeasureTypeChange();
+    this.onEditPurchasePaymentStatusChange();
+    this.updateEditPurchaseCalculations();
+    this.attachGlobalNumberMasks();
+    this.openModal('edit-purchase-modal');
+  }
+
+  onEditPurchasePaymentStatusChange() {
+    const statusSelect = document.getElementById('edit-po-payment-status');
+    const methodGroup = document.getElementById('edit-po-payment-method-group');
+    if (statusSelect && methodGroup) {
+      methodGroup.style.display = statusSelect.value === 'Pagado Total' ? 'block' : 'none';
+    }
+    this.updateEditPurchaseCalculations();
+  }
+
+  onEditPurchaseMeasureTypeChange() {
+    const measureSelect = document.getElementById('edit-po-measure-type');
+    const isPesaje = (measureSelect?.value || 'Pesaje') === 'Pesaje';
+    const catSelect = document.getElementById('edit-po-category-select');
+    const catObj = catSelect ? (this.data.categories || []).find(c => c.id === catSelect.value || c.name === catSelect.value) : null;
+    const isExtras = Boolean(catObj && (catObj.type === 'extras' || catObj.isExtra));
+
+    const qtyLabel = document.getElementById('edit-po-quantity-label');
+    const qtyUnit = document.getElementById('edit-po-quantity-unit');
+    const costLabel = document.getElementById('edit-po-unit-cost-label');
+    const gramsGroup = document.getElementById('edit-po-grams-group');
+    const gramsInput = document.getElementById('edit-po-product-grams');
+
+    if (isPesaje) {
+      if (qtyLabel) qtyLabel.textContent = 'Cantidad en gramos *';
+      if (qtyUnit) { qtyUnit.textContent = 'g'; qtyUnit.style.color = '#D97706'; }
+      if (costLabel) costLabel.textContent = 'Costo por gramo ($) *';
+      if (gramsGroup) gramsGroup.style.display = 'none';
+    } else {
+      if (qtyLabel) qtyLabel.textContent = isExtras ? 'Cantidad de manillas (Unidades) *' : 'Cantidad (Unidades) *';
+      if (qtyUnit) { qtyUnit.textContent = 'u.'; qtyUnit.style.color = '#4F46E5'; }
+      if (isExtras) {
+        if (costLabel) costLabel.textContent = 'Costo unitario ($) *';
+        if (gramsGroup) gramsGroup.style.display = 'none';
+      } else {
+        const pieceGrams = this.parseCleanNumber(gramsInput?.value);
+        if (costLabel) costLabel.textContent = pieceGrams > 0 ? 'Costo por gramo ($) *' : 'Costo unitario ($) *';
+        if (gramsGroup) gramsGroup.style.display = 'block';
+      }
+    }
+
+    this.updateEditPurchaseCalculations();
+  }
+
+  updateEditPurchaseCalculations() {
+    const poId = document.getElementById('edit-po-id')?.value;
+    const po = (this.data.purchases || []).find(p => p && p.id === poId);
+    const measureSelect = document.getElementById('edit-po-measure-type');
+    const isPesaje = (measureSelect?.value || 'Pesaje') === 'Pesaje';
+    const catSelect = document.getElementById('edit-po-category-select');
+    const catObj = catSelect ? (this.data.categories || []).find(c => c.id === catSelect.value || c.name === catSelect.value) : null;
+    const isExtras = Boolean(catObj && (catObj.type === 'extras' || catObj.isExtra));
+
+    const quantity = this.parseCleanNumber(document.getElementById('edit-po-quantity')?.value);
+    const unitCost = this.parseCleanNumber(document.getElementById('edit-po-unit-cost')?.value);
+    const pieceGrams = (isExtras || isPesaje) ? 0 : this.parseCleanNumber(document.getElementById('edit-po-product-grams')?.value);
+
+    const costLabel = document.getElementById('edit-po-unit-cost-label');
+    if (costLabel && !isPesaje) {
+      costLabel.textContent = (!isExtras && pieceGrams > 0) ? 'Costo por gramo ($) *' : 'Costo unitario ($) *';
+    }
+
+    let totalGrams = 0;
+    if (!isExtras) {
+      totalGrams = isPesaje ? quantity : (pieceGrams > 0 ? Math.round(quantity * pieceGrams * 100) / 100 : 0);
+    }
+    const totalCost = totalGrams > 0 ? Math.round(totalGrams * unitCost) : Math.round(quantity * unitCost);
+
+    const totalPreview = document.getElementById('edit-po-preview-total');
+    const gramsPreview = document.getElementById('edit-po-preview-grams');
+    const impactEl = document.getElementById('edit-po-impact-info');
+
+    if (totalPreview) totalPreview.textContent = this.formatCurrency(totalCost);
+    if (gramsPreview) {
+      if (isPesaje && !isExtras) {
+        gramsPreview.textContent = `${this.formatNumberWithCommas(totalGrams, true)} g`;
+      } else {
+        gramsPreview.textContent = (!isExtras && pieceGrams > 0)
+          ? `${this.formatNumberWithCommas(totalGrams, true)} g (${this.formatNumberWithCommas(quantity)} u.)`
+          : `${this.formatNumberWithCommas(quantity)} u.`;
+      }
+    }
+
+    if (impactEl && po) {
+      const notes = [];
+      const oldTotal = Number(po.total) || 0;
+      const oldQty = Number(po.quantity !== undefined ? po.quantity : (po.itemsCount || 1)) || 0;
+      if (totalCost !== oldTotal) {
+        notes.push(`Total: ${this.formatCurrency(oldTotal)} → ${this.formatCurrency(totalCost)}`);
+      }
+      if (quantity !== oldQty) {
+        const diff = Math.round((quantity - oldQty) * 100) / 100;
+        notes.push(`Stock: ${diff >= 0 ? '+' : ''}${diff}`);
+      }
+      const newStatus = document.getElementById('edit-po-payment-status')?.value || 'Pagado Total';
+      const newMethod = newStatus === 'Pendiente' ? 'Crédito Proveedor' : (document.getElementById('edit-po-payment-method')?.value || 'Efectivo');
+      const oldWasCash = po.paymentStatus === 'Pagado Total' && ((po.paymentMethod || '').toLowerCase().includes('efectivo') || (po.paymentMethod || '').toLowerCase().includes('caja')) && po.deductedFromDrawer !== false;
+      const newIsCash = newStatus === 'Pagado Total' && (newMethod.toLowerCase().includes('efectivo') || newMethod.toLowerCase().includes('caja'));
+      if (oldWasCash && !newIsCash) {
+        notes.push(`💵 Reintegra ${this.formatCurrency(oldTotal)} a caja`);
+      } else if (!oldWasCash && newIsCash) {
+        notes.push(`💵 Descuenta ${this.formatCurrency(totalCost)} de caja`);
+      } else if (oldWasCash && newIsCash && totalCost !== oldTotal) {
+        const deltaCash = totalCost - oldTotal;
+        notes.push(deltaCash > 0 ? `💵 Sale ${this.formatCurrency(deltaCash)} extra de caja` : `💵 Reintegra ${this.formatCurrency(Math.abs(deltaCash))} a caja`);
+      }
+      if (newStatus === 'Pendiente') {
+        notes.push(`⏳ Queda en Créditos Proveedores`);
+      } else if (po.paymentStatus === 'Pendiente') {
+        notes.push(`✓ Salda deuda de proveedor`);
+      }
+      impactEl.innerHTML = notes.length > 0 ? notes.join(' · ') : 'Edita los campos que necesites corregir y guarda los cambios.';
+    }
+  }
+
+  async submitEditPurchaseOrder() {
+    if (this._isSubmittingPurchase) return;
+    const submitBtn = document.getElementById('edit-po-submit-btn');
+    const origBtnHtml = submitBtn ? submitBtn.innerHTML : '';
+    try {
+      if (!this.isAdminUser() && !this.canPerformAction('edit', 'purchase')) {
+        this.showToast('Acceso Denegado: Tu rol no tiene permisos para editar órdenes de compra.', 'danger');
+        return;
+      }
+
+      const poId = (document.getElementById('edit-po-id')?.value || '').trim();
+      const po = (this.data.purchases || []).find(p => p && p.id === poId);
+      if (!po) {
+        this.showToast(`Orden de compra #${poId} no encontrada.`, 'warning');
+        return;
+      }
+
+      const newProdName = (document.getElementById('edit-po-product-name')?.value || '').trim();
+      const newSku = (document.getElementById('edit-po-product-sku')?.value || '').trim();
+      const defaultMetalCat = (this.data.categories || []).find(c => c.type !== 'extras' && !c.isExtra) || (this.data.categories || [])[0];
+      const newCatId = (document.getElementById('edit-po-category-select')?.value || defaultMetalCat?.id || 'cat-nacional').trim();
+      const newMeasureType = document.getElementById('edit-po-measure-type')?.value || 'Pesaje';
+      const newIsPesaje = newMeasureType === 'Pesaje';
+      const newIsUnidades = !newIsPesaje;
+      const newDate = (document.getElementById('edit-po-date')?.value || po.date || new Date().toISOString().slice(0, 10)).trim();
+      const newQty = this.parseCleanNumber(document.getElementById('edit-po-quantity')?.value) || 0;
+      const newUnitCost = this.parseCleanNumber(document.getElementById('edit-po-unit-cost')?.value) || 0;
+      const rawSupp = (document.getElementById('edit-po-supp-select')?.value || '').trim();
+      const newSupp = rawSupp || 'Proveedor General';
+      const newPaymentStatus = document.getElementById('edit-po-payment-status')?.value || 'Pagado Total';
+      const newIsPaid = newPaymentStatus === 'Pagado Total';
+      const newPaymentMethod = newIsPaid ? (document.getElementById('edit-po-payment-method')?.value || 'Efectivo') : 'Crédito Proveedor';
+
+      if (!newProdName) {
+        this.showToast('El nombre del producto es obligatorio.', 'warning');
+        return;
+      }
+      if (!newSku) {
+        this.showToast('El código (SKU) del producto es obligatorio.', 'warning');
+        return;
+      }
+      if (newQty <= 0) {
+        this.showToast('La cantidad debe ser mayor a 0.', 'warning');
+        return;
+      }
+
+      const newCatObj = (this.data.categories || []).find(c => c.id === newCatId || c.name === newCatId) || defaultMetalCat || { id: 'cat-nacional', name: 'Nacional' };
+      const newIsExtras = Boolean(newCatObj.type === 'extras' || newCatObj.isExtra);
+      const newPieceWeight = (!newIsExtras && newIsUnidades) ? (this.parseCleanNumber(document.getElementById('edit-po-product-grams')?.value) || 0) : 0;
+      const newTotalGrams = newIsExtras ? 0 : (newIsPesaje ? newQty : (newPieceWeight > 0 ? Math.round(newQty * newPieceWeight * 100) / 100 : 0));
+      const newTotalCost = newTotalGrams > 0 ? Math.round(newTotalGrams * newUnitCost) : Math.round(newQty * newUnitCost);
+
+      // 1. Localizar producto original y verificar destino por SKU
+      let oldProd = null;
+      if (po.productId) {
+        oldProd = (this.data.products || []).find(p => p && String(p.id) === String(po.productId));
+      }
+      if (!oldProd && po.productSku) {
+        const cleanOldSku = String(po.productSku).trim().toLowerCase();
+        const cleanOldName = String(po.productName || '').trim().toLowerCase();
+        if (cleanOldSku === 'bl' && cleanOldName) {
+          oldProd = (this.data.products || []).find(p => p && String(p.sku || '').trim().toLowerCase() === 'bl' && String(p.name || '').trim().toLowerCase() === cleanOldName);
+        } else {
+          oldProd = (this.data.products || []).find(p => p && String(p.sku || '').trim().toLowerCase() === cleanOldSku);
+        }
+      }
+
+      let targetProd = oldProd;
+      const newSkuNorm = newSku.toLowerCase().trim();
+      const newNameNorm = newProdName.toLowerCase().trim();
+      if (newSkuNorm !== 'bl') {
+        const otherSkuOwner = (this.data.products || []).find(p =>
+          p && p.sku && String(p.sku).trim().toLowerCase() === newSkuNorm && (!oldProd || String(p.id) !== String(oldProd.id))
+        );
+        if (otherSkuOwner) {
+          if (otherSkuOwner.name && otherSkuOwner.name.toLowerCase().trim() !== newNameNorm) {
+            this.showToast(`El código "${newSku}" ya pertenece a "${otherSkuOwner.name}". Usa otro código o el nombre exacto de ese producto.`, 'warning');
+            return;
+          }
+          targetProd = otherSkuOwner;
+        }
+      } else if (oldProd && (String(oldProd.sku || '').trim().toLowerCase() !== 'bl' || String(oldProd.name || '').trim().toLowerCase() !== newNameNorm)) {
+        const otherBl = (this.data.products || []).find(p =>
+          p && p.sku && String(p.sku).trim().toLowerCase() === 'bl' &&
+          String(p.name || '').trim().toLowerCase() === newNameNorm &&
+          String(p.id) !== String(oldProd.id)
+        );
+        if (otherBl) targetProd = otherBl;
+      }
+
+      const oldQty = Number(po.quantity !== undefined ? po.quantity : (po.itemsCount || 1)) || 0;
+      const oldUnitCost = Number(po.unitCost) || 0;
+      const oldTotalCost = Number(po.total) || 0;
+      const oldPaidAmount = Number(po.paidAmount) || 0;
+      const oldSupplier = po.supplier || 'Proveedor General';
+      const oldSuppNorm = oldSupplier.toLowerCase().trim();
+      const newSuppNorm = newSupp.toLowerCase().trim();
+      const oldPaymentStatus = po.paymentStatus || 'Pagado Total';
+      const oldPaymentMethod = po.paymentMethod || '';
+      const oldDeducted = po.deductedFromDrawer;
+      const oldClosedShiftId = po.closedShiftId || null;
+      const oldShiftId = po.shiftId || null;
+
+      // Validar impacto negativo en stock antes de aplicar cambios
+      if (targetProd && oldProd && String(targetProd.id) === String(oldProd.id)) {
+        const curStock = this.parseCleanNumber(oldProd.stock) || 0;
+        if (curStock - oldQty + newQty < -0.0001) {
+          if (!confirm(`⚠️ Atención: Parte del stock de "${oldProd.name}" ya fue vendida (stock actual: ${curStock}). Reducir la compra de ${oldQty} a ${newQty} dejará el stock en 0. ¿Continuar?`)) {
+            return;
+          }
+        }
+      } else if (oldProd) {
+        const curOldStock = this.parseCleanNumber(oldProd.stock) || 0;
+        if (curOldStock < oldQty - 0.0001) {
+          if (!confirm(`⚠️ Atención: Parte del stock original de "${oldProd.name}" (${curOldStock}) es menor a lo comprado (${oldQty}). Su stock pasará a 0 al mover la compra. ¿Continuar?`)) {
+            return;
+          }
+        }
+      }
+
+      // Verificar si hay abonos parciales vinculados a esta orden
+      const relatedAbonos = (this.data.abonosCompras || []).filter(ab => ab && ab.poId === po.id);
+      const relatedAbonosSum = Math.round(relatedAbonos.reduce((s, ab) => s + (Number(ab.amount) || 0), 0) * 100) / 100;
+      const mustClearAbonos = relatedAbonos.length > 0 && (newIsPaid || oldSuppNorm !== newSuppNorm || newTotalCost < relatedAbonosSum - 0.01);
+      if (mustClearAbonos) {
+        if (!confirm(`Esta orden tiene ${relatedAbonos.length} abono(s) por ${this.formatCurrency(relatedAbonosSum)}. Al aplicar este cambio se anularán esos abonos (reintegrando efectivo si aplica). ¿Continuar?`)) {
+          return;
+        }
+      }
+
+      this._isSubmittingPurchase = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = '⏳ Guardando...';
+      }
+
+      // 2. Actualizar Inventario y Productos
+      if (!this._manualStockOverrideIds) this._manualStockOverrideIds = new Set();
+
+      if (targetProd && oldProd && String(targetProd.id) === String(oldProd.id)) {
+        const curStock = this.parseCleanNumber(oldProd.stock) || 0;
+        const otherStock = Math.max(0, curStock - oldQty);
+        const curProdCost = this.parseCleanNumber(oldProd.cost) || 0;
+
+        if (newUnitCost > 0) {
+          if (otherStock <= 0.001) {
+            oldProd.cost = newUnitCost;
+          } else if (newUnitCost !== oldUnitCost || newQty !== oldQty) {
+            const priorVal = Math.max(0, (curStock * curProdCost) - (oldQty * oldUnitCost));
+            const priorAvg = priorVal / otherStock;
+            const denom = otherStock + newQty;
+            oldProd.cost = (priorAvg > 0 && denom > 0)
+              ? Math.round(((priorVal + newQty * newUnitCost) / denom) * 100) / 100
+              : newUnitCost;
+          }
+        }
+
+        oldProd.name = newProdName;
+        oldProd.sku = newSku;
+        oldProd.category = newCatObj.id;
+        oldProd.categoryName = newCatObj.name;
+        oldProd.isExtra = newIsExtras;
+        oldProd.measureType = newIsExtras ? 'Unidades' : newMeasureType;
+        oldProd.weightUnit = (newIsExtras || !newIsPesaje) ? 'u.' : 'g';
+        oldProd.unit = oldProd.weightUnit;
+        if (newIsUnidades && !newIsExtras && newPieceWeight > 0) {
+          oldProd.pieceWeight = newPieceWeight;
+          oldProd.weight = newPieceWeight;
+        } else if ((newIsPesaje || newIsExtras) && otherStock <= 0.001) {
+          oldProd.pieceWeight = 0;
+          oldProd.weight = 0;
+        }
+        if (newSupp !== 'Proveedor General') {
+          oldProd.supplier = newSupp;
+        }
+        oldProd.stock = Math.round(Math.max(0, curStock - oldQty + newQty) * 100) / 100;
+        const minS = oldProd.minStock !== undefined ? oldProd.minStock : (newIsUnidades ? 1 : 0.5);
+        oldProd.status = oldProd.stock > minS ? 'active' : (oldProd.stock > 0 ? 'low_stock' : 'out_of_stock');
+        this._manualStockOverrideIds.add(String(oldProd.id));
+      } else {
+        if (oldProd) {
+          const curOldStock = this.parseCleanNumber(oldProd.stock) || 0;
+          oldProd.stock = Math.round(Math.max(0, curOldStock - oldQty) * 100) / 100;
+          const minOld = oldProd.minStock !== undefined ? oldProd.minStock : 1;
+          oldProd.status = oldProd.stock > minOld ? 'active' : (oldProd.stock > 0 ? 'low_stock' : 'out_of_stock');
+          this._manualStockOverrideIds.add(String(oldProd.id));
+        }
+        if (!targetProd) {
+          targetProd = {
+            id: this.generateUniqueId('PRD-CJ', this.data.products),
+            sku: newSku,
+            name: newProdName,
+            measureType: newIsExtras ? 'Unidades' : newMeasureType,
+            weightUnit: (newIsExtras || !newIsPesaje) ? 'u.' : 'g',
+            unit: (newIsExtras || !newIsPesaje) ? 'u.' : 'g',
+            category: newCatObj.id,
+            categoryName: newCatObj.name,
+            isExtra: newIsExtras,
+            supplier: newSupp,
+            cost: newUnitCost,
+            price: 0,
+            stock: newQty,
+            pieceWeight: (!newIsExtras && newIsUnidades) ? newPieceWeight : 0,
+            weight: (!newIsExtras && newIsUnidades) ? newPieceWeight : 0,
+            minStock: newIsUnidades ? 1 : 0.5,
+            status: newQty > 0 ? 'active' : 'out_of_stock',
+            sold30d: 0,
+            createdAt: new Date().toISOString()
+          };
+          if (!Array.isArray(this.data.products)) this.data.products = [];
+          this.data.products.unshift(targetProd);
+        } else {
+          const curTgtStock = this.parseCleanNumber(targetProd.stock) || 0;
+          const oldTgtCost = this.parseCleanNumber(targetProd.cost) || 0;
+          if (newUnitCost > 0) {
+            if (curTgtStock > 0 && oldTgtCost > 0) {
+              targetProd.cost = Math.round(((curTgtStock * oldTgtCost + newQty * newUnitCost) / (curTgtStock + newQty)) * 100) / 100;
+            } else {
+              targetProd.cost = newUnitCost;
+            }
+          }
+          targetProd.measureType = newIsExtras ? 'Unidades' : newMeasureType;
+          targetProd.weightUnit = (newIsExtras || !newIsPesaje) ? 'u.' : 'g';
+          targetProd.unit = targetProd.weightUnit;
+          targetProd.category = newCatObj.id;
+          targetProd.categoryName = newCatObj.name;
+          targetProd.isExtra = newIsExtras;
+          if (newIsUnidades && !newIsExtras && newPieceWeight > 0 && curTgtStock <= 0) {
+            targetProd.pieceWeight = newPieceWeight;
+            targetProd.weight = newPieceWeight;
+          }
+          targetProd.stock = Math.round((curTgtStock + newQty) * 100) / 100;
+          const minTgt = targetProd.minStock !== undefined ? targetProd.minStock : (newIsUnidades ? 1 : 0.5);
+          targetProd.status = targetProd.stock > minTgt ? 'active' : (targetProd.stock > 0 ? 'low_stock' : 'out_of_stock');
+        }
+        this._manualStockOverrideIds.add(String(targetProd.id));
+      }
+
+      // 3. Reversar impacto previo de Abonos, Créditos a Proveedores y Efectivo
+      let removedCashAbonos = 0;
+      let keptAbonosSum = relatedAbonosSum;
+      if (mustClearAbonos) {
+        relatedAbonos.forEach(ab => {
+          const m = (ab.method || '').toLowerCase();
+          if (m.includes('efectivo') || m.includes('caja')) {
+            removedCashAbonos += Number(ab.amount) || 0;
+          }
+        });
+        this.data.abonosCompras = (this.data.abonosCompras || []).filter(ab => ab && ab.poId !== po.id);
+        keptAbonosSum = 0;
+      }
+
+      const oldPaidEffective = relatedAbonos.length > 0
+        ? relatedAbonosSum
+        : ((oldPaymentStatus === 'Pagado Total' || oldPaidAmount > 0) ? (oldPaidAmount || oldTotalCost) : 0);
+      const oldUnpaid = Math.max(0, Math.round((oldTotalCost - oldPaidEffective) * 100) / 100);
+
+      if (Array.isArray(this.data.supplierCredits)) {
+        const updatedCredits = [];
+        this.data.supplierCredits.forEach(cred => {
+          if (!cred) return;
+          const hasPoInList = Array.isArray(cred.purchaseOrderIds) && cred.purchaseOrderIds.includes(po.id);
+          const isDirectMatch = cred.poId === po.id || cred.id === po.id;
+          const isSameSuppActive = oldSuppNorm && (cred.supplier || '').toLowerCase().trim() === oldSuppNorm && cred.status !== 'Pagado Total' && oldUnpaid > 0;
+
+          if (isDirectMatch || hasPoInList || isSameSuppActive) {
+            if (Array.isArray(cred.purchaseOrderIds)) {
+              cred.purchaseOrderIds = cred.purchaseOrderIds.filter(pid => pid !== po.id);
+            }
+            if (oldUnpaid > 0) {
+              cred.totalOwed = Math.round(Math.max(0, (Number(cred.totalOwed) || 0) - oldTotalCost) * 100) / 100;
+              cred.pendingAmount = Math.round(Math.max(0, (Number(cred.pendingAmount) || 0) - oldUnpaid) * 100) / 100;
+              if (mustClearAbonos && relatedAbonosSum > 0) {
+                cred.paidAmount = Math.round(Math.max(0, (Number(cred.paidAmount) || 0) - relatedAbonosSum) * 100) / 100;
+              }
+            }
+            const remainingPOs = Array.isArray(cred.purchaseOrderIds) ? cred.purchaseOrderIds.length : 0;
+            if (cred.pendingAmount > 0 || remainingPOs > 0 || (Number(cred.paidAmount) || 0) > 0) {
+              if (cred.pendingAmount <= 0) cred.status = 'Pagado Total';
+              updatedCredits.push(cred);
+            }
+          } else {
+            updatedCredits.push(cred);
+          }
+        });
+        this.data.supplierCredits = updatedCredits;
+      }
+
+      const oldSuppObj = (this.data.suppliers || []).find(s => s && s.name?.toLowerCase().trim() === oldSuppNorm);
+      if (oldSuppObj && oldUnpaid > 0) {
+        oldSuppObj.creditBalance = Math.round(Math.max(0, (Number(oldSuppObj.creditBalance) || 0) - oldUnpaid) * 100) / 100;
+      }
+
+      // 4. Actualizar la Orden de Compra
+      const oldWasCashDirect = relatedAbonos.length === 0 &&
+        (oldPaymentMethod.toLowerCase().includes('efectivo') || oldPaymentMethod.toLowerCase().includes('caja')) &&
+        (oldPaymentStatus === 'Pagado Total' || oldPaidAmount > 0) &&
+        oldDeducted !== false;
+      const oldCashOut = (oldWasCashDirect ? (oldPaidAmount || oldTotalCost) : 0) + removedCashAbonos;
+
+      po.supplier = newSupp;
+      po.productId = targetProd.id;
+      po.productName = targetProd.name;
+      po.productSku = targetProd.sku || newSku;
+      po.category = newCatObj.id;
+      po.categoryName = newCatObj.name;
+      po.measureType = newIsExtras ? 'Unidades' : newMeasureType;
+      po.quantity = newQty;
+      po.itemsCount = newIsUnidades ? newQty : 1;
+      po.unitCost = newUnitCost;
+      po.productGrams = newPieceWeight;
+      po.totalGrams = newTotalGrams;
+      po.total = newTotalCost;
+      po.date = newDate;
+      po.editedAt = new Date().toISOString();
+      po.editedBy = this.currentUser?.name || 'Administrador';
+
+      if (newIsPaid) {
+        po.paymentStatus = 'Pagado Total';
+        po.paymentMethod = newPaymentMethod;
+        po.paidAmount = newTotalCost;
+        po.deductedFromDrawer = newPaymentMethod.toLowerCase().includes('efectivo') || newPaymentMethod.toLowerCase().includes('caja');
+      } else {
+        const newUnpaid = Math.max(0, Math.round((newTotalCost - keptAbonosSum) * 100) / 100);
+        po.paymentStatus = newUnpaid <= 0 ? 'Pagado Total' : 'Pendiente';
+        po.paymentMethod = 'Crédito Proveedor';
+        po.paidAmount = keptAbonosSum;
+        po.deductedFromDrawer = false;
+
+        if (newUnpaid > 0) {
+          if (!Array.isArray(this.data.supplierCredits)) this.data.supplierCredits = [];
+          const newSuppObj = (this.data.suppliers || []).find(s => s && s.name?.toLowerCase().trim() === newSuppNorm);
+          let activeCredit = this.data.supplierCredits.find(sc => {
+            const scSupp = (sc.supplier || '').toLowerCase().trim();
+            const matchSupp = scSupp === newSuppNorm || (newSuppObj && sc.supplierId === newSuppObj.id);
+            return matchSupp && (Number(sc.pendingAmount) > 0 || sc.status !== 'Pagado Total');
+          });
+          const now = new Date();
+          if (activeCredit) {
+            activeCredit.totalOwed = Math.round(((Number(activeCredit.totalOwed) || 0) + newTotalCost) * 100) / 100;
+            activeCredit.pendingAmount = Math.round(((Number(activeCredit.pendingAmount) || 0) + newUnpaid) * 100) / 100;
+            activeCredit.lastPurchaseDate = newDate;
+            activeCredit.status = 'Pendiente';
+            if (!Array.isArray(activeCredit.purchaseOrderIds)) {
+              activeCredit.purchaseOrderIds = activeCredit.poId ? [activeCredit.poId] : [];
+            }
+            if (!activeCredit.purchaseOrderIds.includes(po.id)) activeCredit.purchaseOrderIds.push(po.id);
+            if (!Array.isArray(activeCredit.history)) activeCredit.history = [];
+            activeCredit.history.push({
+              type: 'purchase_edit',
+              poId: po.id,
+              amount: newUnpaid,
+              date: `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+              description: `Edición ${po.id}: ${po.productName} (${newTotalGrams > 0 ? newTotalGrams + 'g' : newQty + ' und'})`
+            });
+          } else {
+            this.data.supplierCredits.push({
+              id: this.getNextSupplierCreditId(),
+              poId: po.id,
+              purchaseOrderIds: [po.id],
+              supplier: newSuppObj ? newSuppObj.name : newSupp,
+              supplierId: newSuppObj ? newSuppObj.id : '',
+              totalOwed: newTotalCost,
+              paidAmount: keptAbonosSum,
+              pendingAmount: newUnpaid,
+              date: newDate,
+              lastPurchaseDate: newDate,
+              dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+              status: 'Pendiente',
+              history: [{
+                type: 'purchase_edit',
+                poId: po.id,
+                amount: newUnpaid,
+                date: `${now.toISOString().slice(0, 10)} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+                description: `Edición ${po.id}: ${po.productName} (${newTotalGrams > 0 ? newTotalGrams + 'g' : newQty + ' und'})`
+              }]
+            });
+          }
+          if (newSuppObj) {
+            newSuppObj.creditBalance = Math.round(((Number(newSuppObj.creditBalance) || 0) + newUnpaid) * 100) / 100;
+          }
+        }
+      }
+
+      this.syncSupplierCreditsState();
+
+      // 5. Reconciliar Caja (turno abierto o turno histórico cerrado)
+      const newCashOut = po.deductedFromDrawer ? newTotalCost : 0;
+      const cashDelta = Math.round((newCashOut - oldCashOut) * 100) / 100;
+
+      const isActiveShiftOrder = !oldClosedShiftId &&
+        this.data.cashShiftLog?.status === 'Abierto' &&
+        (!oldShiftId || oldShiftId === this.data.cashShiftLog.shiftId);
+
+      if (isActiveShiftOrder) {
+        this.calculateShiftTotals();
+      } else if (Math.abs(cashDelta) > 0.01) {
+        const targetShiftId = oldClosedShiftId || oldShiftId;
+        if (Array.isArray(this.data.cashShiftsHistory) && targetShiftId) {
+          const histShift = this.data.cashShiftsHistory.find(s => s && (s.shiftId === targetShiftId || s.id === targetShiftId));
+          if (histShift) {
+            histShift.cashExpenses = Math.round(Math.max(0, (Number(histShift.cashExpenses) || 0) + cashDelta) * 100) / 100;
+            histShift.expectedCashInDrawer = Math.round(((Number(histShift.openingCash) || 0) + (Number(histShift.cashSales) || 0) - (Number(histShift.cashExpenses) || 0)) * 100) / 100;
+            if (histShift.closingCash !== undefined) {
+              histShift.difference = Math.round((Number(histShift.closingCash) - Number(histShift.expectedCashInDrawer)) * 100) / 100;
+            }
+          }
+        }
+        if (this.data.cashShiftLog && (!targetShiftId || this.data.cashShiftLog.shiftId === targetShiftId)) {
+          this.data.cashShiftLog.cashExpenses = Math.round(Math.max(0, (Number(this.data.cashShiftLog.cashExpenses) || 0) + cashDelta) * 100) / 100;
+          this.data.cashShiftLog.expectedCashInDrawer = Math.round(((Number(this.data.cashShiftLog.openingCash) || 0) + (Number(this.data.cashShiftLog.cashSales) || 0) - (Number(this.data.cashShiftLog.cashExpenses) || 0)) * 100) / 100;
+          if (this.data.store) {
+            this.data.store.cashInBox = this.data.cashShiftLog.expectedCashInDrawer;
+          }
+        }
+      }
+
+      // 6. Sincronizar categorías, KPIs y guardar
+      this.recomputeGlobalAvgCostKpis();
+      this.closeModal('edit-purchase-modal');
+
+      await this.savePersistence();
+      this.syncAllModules();
+      this.renderFinComprasTable();
+      this.renderFinCreditosProveedoresTable();
+      this.renderSuppliersTable();
+      this.renderRepCompras();
+      this.renderAbonosComprasTable();
+      this.renderInventoryTable();
+      this.renderInvCategoriasTable();
+      this.renderCuadreCajaCard();
+      this.renderCashStatusIndicator();
+
+      this.showToast(`Orden ${po.id} actualizada (${po.paymentStatus} · ${po.paymentMethod})`, 'success');
+    } catch (err) {
+      console.error('[NexusApp] Error editando orden de compra:', err);
+      this.showToast(`Error al editar orden de compra: ${err.message}`, 'danger');
+    } finally {
+      this._isSubmittingPurchase = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        if (origBtnHtml) submitBtn.innerHTML = origBtnHtml;
+      }
+    }
+  }
+
 
   setupConfigForm() {
     const configForm = document.getElementById('config-store-form');
@@ -6816,6 +7500,8 @@ class NexusApp {
       });
       this.data.supplierCredits = updatedCredits;
     }
+
+    this.syncSupplierCreditsState();
 
     // 4. ELIMINAR LA ORDEN DE COMPRA
     this.data.purchases = (this.data.purchases || []).filter(p => p.id !== id);
@@ -10861,15 +11547,19 @@ class NexusApp {
       return;
     }
     const canDeletePO = this.isAdminUser();
+    const canEditPO = canDeletePO || this.canPerformAction('edit', 'purchase');
 
     tbody.innerHTML = this.data.purchases.map(po => {
       const isPaid = po.paymentStatus === 'Pagado Total';
+      const editBtn = canEditPO
+        ? `<button class="btn-action-edit" onclick="app.openEditPurchaseModal('${this.escapeHtml(po.id)}')" title="Editar orden de compra (producto, cantidad, costo, método de pago o crédito)" style="padding:2px 8px; margin-right:4px;">✏️ Editar</button>`
+        : '';
       const receiptBtn = `<button class="btn-action-view" onclick="app.showPurchaseReceiptModal('${po.id}')" title="Ver Recibo Térmico de Compra" style="margin-right:4px;">🧾 Recibo</button>`;
       const payBtn = !isPaid 
         ? `<button class="btn btn-primary text-xs" onclick="app.markPurchaseAsPaid('${po.id}')" title="Marcar como pagada y saldar cuenta" style="padding:2px 8px; margin-right:4px; font-weight:700; background:#059669; border-color:#059669;">💳 Pagar</button>` 
         : '';
       const deleteBtn = canDeletePO ? `<button class="btn-action-delete" onclick="app.deletePurchaseOrder('${po.id}')" title="Reversar compra, devolver dinero a caja y descontar inventario" style="padding:2px 8px; font-size:0.75rem; font-weight:700;">🔄 Reversar Compra</button>` : '';
-      const actionHtml = `<div class="action-btn-group">${payBtn}${receiptBtn}${deleteBtn}</div>`;
+      const actionHtml = `<div class="action-btn-group">${editBtn}${payBtn}${receiptBtn}${deleteBtn}</div>`;
 
       const prodDisplay = po.productName ? `
         <div style="font-weight:700; color:var(--text-main); font-size:0.92rem;">${this.escapeHtml(po.productName)}</div>
