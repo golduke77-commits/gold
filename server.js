@@ -384,7 +384,9 @@ app.post('/api/data', async (req, res) => {
       let existingContent = null;
       if (mongoConnected) {
         const loaded = await loadStoreFromMongo();
-        if (loaded && loaded.data) {
+        if (loaded && loaded.rawJson) {
+          existingContent = JSON.parse(loaded.rawJson);
+        } else if (loaded && loaded.data) {
           existingContent = loaded.data;
         }
       } else {

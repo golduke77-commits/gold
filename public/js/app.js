@@ -445,6 +445,36 @@ class NexusApp {
     return false;
   }
 
+  _wireAppModulesAndUrlParams() {
+    this.setupNavigation();
+    this.setupSidebarToggle();
+    this.setupPOS();
+    this.setupInventory();
+    this.setupCheckout();
+    this.setupGlobalSearch();
+    this.setupCrudModals();
+    this.setupConfigForm();
+    this.setupKeyboardShortcuts();
+    this.setupRealtimeSync();
+    this.attachGlobalNumberMasks();
+    this.initAiCopilot();
+  }
+
+  _applyUrlNavigation() {
+    const urlParams = new URLSearchParams(window.location.search);
+    const pView = urlParams.get('view');
+    const sView = urlParams.get('sub');
+    const qParam = urlParams.get('q');
+    if (pView && sView) {
+      this.switchSubView(pView, sView);
+      if (sView === 'inf_tendencia' && qParam) {
+        const input = document.getElementById('tendencia-product-input');
+        if (input) input.value = qParam;
+        this.consultarTendencia(qParam);
+      }
+    }
+  }
+
   async init() {
     const setup = async () => {
       try {
@@ -465,35 +495,12 @@ class NexusApp {
         if (cachedBoot.ok) {
           this.applyBrandingSettings(this.data.store?.branding);
           this.checkAuth();
-          this.setupNavigation();
-          this.setupSidebarToggle();
-          this.setupPOS();
-          this.setupInventory();
-          this.setupCheckout();
-          this.setupGlobalSearch();
-          this.setupCrudModals();
-          this.setupConfigForm();
+          this._wireAppModulesAndUrlParams();
           this.renderAllTables();
-          this.setupKeyboardShortcuts();
-          this.setupRealtimeSync();
-          this.attachGlobalNumberMasks();
-          this.initAiCopilot();
           if (typeof Chart !== 'undefined') {
             this.initCharts();
           }
-
-          const urlParams = new URLSearchParams(window.location.search);
-          const pView = urlParams.get('view');
-          const sView = urlParams.get('sub');
-          const qParam = urlParams.get('q');
-          if (pView && sView) {
-            this.switchSubView(pView, sView);
-            if (sView === 'inf_tendencia' && qParam) {
-              const input = document.getElementById('tendencia-product-input');
-              if (input) input.value = qParam;
-              this.consultarTendencia(qParam);
-            }
-          }
+          this._applyUrlNavigation();
 
           // Verificar nube en segundo plano sin bloquear el arranque con ceros
           this._initialLoadPromise = this.loadPersistence({
@@ -506,6 +513,8 @@ class NexusApp {
           return;
         }
 
+        // Cablear módulos antes de esperar la red para evitar ventanas sin listeners si el usuario inicia sesión en frío
+        this._wireAppModulesAndUrlParams();
         this._initialLoadPromise = this.loadPersistence({
           fromCacheBoot: false,
           cachedLocal: cachedBoot.localData,
@@ -516,18 +525,13 @@ class NexusApp {
 
         await this._initialLoadPromise;
         this.applyBrandingSettings(this.data.store?.branding);
-        this.checkAuth();
-        this.setupNavigation();
-        this.setupSidebarToggle();
-        this.setupPOS();
-        this.setupInventory();
-        this.setupCheckout();
-        this.setupGlobalSearch();
-        this.setupCrudModals();
-        this.setupConfigForm();
+        if (!this.currentUser) {
+          this.checkAuth();
+        } else {
+          this.updateUIForRole();
+          this.enforceAuthorizedView();
+        }
         this.renderAllTables();
-        this.setupKeyboardShortcuts();
-        this.setupRealtimeSync();
         if (this._needsImmediateRecoverySync) {
           this._needsImmediateRecoverySync = false;
           this.savePersistence().then(ok => {
@@ -537,26 +541,10 @@ class NexusApp {
           });
         }
         this.attachGlobalNumberMasks();
-        this.initAiCopilot();
-
         if (typeof Chart !== 'undefined') {
           this.initCharts();
         }
-
-        const urlParams = new URLSearchParams(window.location.search);
-        const pView = urlParams.get('view');
-        const sView = urlParams.get('sub');
-        const qParam = urlParams.get('q');
-        if (pView && sView) {
-          this.switchSubView(pView, sView);
-          if (sView === 'inf_tendencia') {
-            if (qParam) {
-              const input = document.getElementById('tendencia-product-input');
-              if (input) input.value = qParam;
-              this.consultarTendencia(qParam);
-            }
-          }
-        }
+        this._applyUrlNavigation();
       } catch (err) {
         console.error('[NexusApp] Startup error:', err);
       }
@@ -1151,6 +1139,7 @@ class NexusApp {
   async loadPersistence(options = {}) {
     const fromCacheBoot = Boolean(options && options.fromCacheBoot);
     const startEpoch = this._localMutationEpoch || 0;
+    const startedWithPendingSync = this.hasPendingLocalSync();
     let localData = (options && options.cachedLocal) || null;
     let pendingMeta = (options && options.cachedPending) || null;
     if (!localData) {
@@ -1223,8 +1212,9 @@ class NexusApp {
       if (res.ok) {
         const dbData = await res.json();
         if (dbData && dbData.products && Array.isArray(dbData.products)) {
-          // Si durante una carga en segundo plano el usuario ya inició una venta o guardado local, no pisar su estado activo
-          if (fromCacheBoot && (this._isSaving || this._pendingSave || this.hasPendingLocalSync() || (this._localMutationEpoch || 0) !== startEpoch)) {
+          // Si durante una carga en segundo plano el usuario inició una venta o un guardado NUEVO local, no pisar su estado activo
+          const newPendingDuringBoot = !startedWithPendingSync && this.hasPendingLocalSync();
+          if (fromCacheBoot && (this._isSaving || this._pendingSave || newPendingDuringBoot || (this._localMutationEpoch || 0) !== startEpoch)) {
             console.log('[NexusApp] Carga en segundo plano diferida por operación local reciente.');
             return;
           }
@@ -2094,6 +2084,10 @@ class NexusApp {
   }
 
   async _runSyncRemoteDataIfChanged() {
+    if (this._initialLoadPromise && !this._initialLoadDone) {
+      await this._initialLoadPromise;
+      return;
+    }
     if (this._isSaving || this._pendingSave || this._isSubmittingProduct || this._isSubmittingPurchase || this._isProcessingPayment) return;
     if (this.hasPendingLocalSync()) {
       const nowMs = Date.now();
