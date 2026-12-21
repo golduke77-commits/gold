@@ -3,6 +3,7 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const dns = require('dns');
+const zlib = require('zlib');
 const mongoose = require('mongoose');
 
 // Zero-dependency local .env loader
@@ -75,13 +76,99 @@ let mongoConnected = false;
 let connectingPromise = null;
 let lastMongoError = null;
 
-// Mongoose Schema for general state
+// Mongoose Schema for general state (supports compressed payloadGz and legacy content)
 const DataSchema = new mongoose.Schema({
   key: { type: String, default: 'main_store', unique: true },
   content: mongoose.Schema.Types.Mixed,
+  payloadGz: Buffer,
+  payloadEncoding: String,
+  contentUpdatedAt: String,
   updatedAt: { type: Date, default: Date.now }
 });
 const DataModel = mongoose.model('NexusData', DataSchema);
+
+let memoryStoreCache = {
+  updatedAt: null,
+  data: null,
+  rawJson: null
+};
+
+function extractBinaryBuffer(val) {
+  if (!val) return null;
+  if (Buffer.isBuffer(val)) return val;
+  if (val instanceof Uint8Array) return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
+  if (val.buffer) {
+    const buf = Buffer.isBuffer(val.buffer) ? val.buffer : Buffer.from(val.buffer);
+    const len = typeof val.position === 'number' ? val.position : buf.length;
+    return buf.subarray(0, len);
+  }
+  if (val.type === 'Buffer' && Array.isArray(val.data)) return Buffer.from(val.data);
+  return null;
+}
+
+function decodeDocPayload(doc) {
+  if (!doc) return null;
+  if (doc.payloadGz) {
+    const gzBuf = extractBinaryBuffer(doc.payloadGz);
+    if (gzBuf && gzBuf.length > 0) {
+      try {
+        const rawJson = zlib.gunzipSync(gzBuf).toString('utf8');
+        const data = JSON.parse(rawJson);
+        return { data, rawJson };
+      } catch (e) {
+        console.warn('[Golduke Server] Error descomprimiendo payloadGz, intentando fallback a content:', e.message);
+      }
+    }
+  }
+  if (doc.content && typeof doc.content === 'object') {
+    const rawJson = JSON.stringify(doc.content);
+    return { data: doc.content, rawJson };
+  }
+  return null;
+}
+
+async function getMetaVersionFromMongo() {
+  const metaDoc = await DataModel.findOne(
+    { key: 'main_store' },
+    { key: 1, contentUpdatedAt: 1, updatedAt: 1, 'content.updatedAt': 1 }
+  ).lean();
+  if (!metaDoc) return null;
+  return (
+    metaDoc.contentUpdatedAt ||
+    (metaDoc.content && metaDoc.content.updatedAt) ||
+    (metaDoc.updatedAt ? new Date(metaDoc.updatedAt).toISOString() : null)
+  );
+}
+
+async function loadStoreFromMongo() {
+  // Validar siempre updatedAt (~120ms) antes de servir desde RAM para evitar desincronía entre instancias Serverless
+  const remoteVer = await getMetaVersionFromMongo();
+  if (
+    memoryStoreCache.data &&
+    memoryStoreCache.rawJson &&
+    memoryStoreCache.updatedAt &&
+    remoteVer &&
+    memoryStoreCache.updatedAt === remoteVer
+  ) {
+    return { data: memoryStoreCache.data, rawJson: memoryStoreCache.rawJson, fromCache: true };
+  }
+
+  const doc = await DataModel.findOne({ key: 'main_store' }).lean();
+  const decoded = decodeDocPayload(doc);
+  if (!decoded || !decoded.data) return null;
+
+  const resolvedVer =
+    doc.contentUpdatedAt ||
+    decoded.data.updatedAt ||
+    (doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null);
+
+  memoryStoreCache = {
+    updatedAt: resolvedVer,
+    data: decoded.data,
+    rawJson: decoded.rawJson
+  };
+  return { data: decoded.data, rawJson: decoded.rawJson, fromCache: false };
+}
 
 // Robust Serverless-friendly MongoDB Atlas Connection Manager
 async function ensureDbConnected() {
@@ -183,22 +270,17 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// GET /api/data/version - Lightweight version check (avoids transferring ~680KB payload when unchanged)
+// GET /api/data/version - Lightweight version check (avoids transferring payload when unchanged)
 app.get('/api/data/version', async (req, res) => {
   try {
     if (!mongoConnected) {
       await ensureDbConnected();
     }
     if (mongoConnected) {
-      const doc = await DataModel.findOne(
-        { key: 'main_store' },
-        { key: 1, updatedAt: 1, 'content.updatedAt': 1 }
-      ).lean();
-      const contentUpdatedAt = doc && doc.content ? doc.content.updatedAt : null;
-      const docUpdatedAt = doc && doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null;
+      const updatedAt = await getMetaVersionFromMongo();
       res.set('Cache-Control', 'no-store');
       return res.json({
-        updatedAt: contentUpdatedAt || docUpdatedAt || null,
+        updatedAt: updatedAt || null,
         serverTime: new Date().toISOString()
       });
     }
@@ -228,19 +310,15 @@ app.get('/api/data', async (req, res) => {
     const metaOnly = req.query && (req.query.metaOnly === '1' || req.query.metaOnly === 'true');
     if (mongoConnected) {
       if (metaOnly) {
-        const metaDoc = await DataModel.findOne(
-          { key: 'main_store' },
-          { key: 1, updatedAt: 1, 'content.updatedAt': 1 }
-        ).lean();
+        const updatedAt = await getMetaVersionFromMongo();
         res.set('Cache-Control', 'no-store');
-        return res.json({
-          updatedAt: metaDoc?.content?.updatedAt || (metaDoc?.updatedAt ? new Date(metaDoc.updatedAt).toISOString() : null)
-        });
+        return res.json({ updatedAt: updatedAt || null });
       }
-      const doc = await DataModel.findOne({ key: 'main_store' }).lean();
-      if (doc && doc.content) {
+      const loaded = await loadStoreFromMongo();
+      if (loaded && loaded.rawJson) {
         res.set('Cache-Control', 'no-store');
-        return res.json(doc.content);
+        res.set('Content-Type', 'application/json; charset=utf-8');
+        return res.send(loaded.rawJson);
       }
     }
     if (!mongoConnected && process.env.VERCEL) {
@@ -305,9 +383,9 @@ app.post('/api/data', async (req, res) => {
     try {
       let existingContent = null;
       if (mongoConnected) {
-        const existingDoc = await DataModel.findOne({ key: 'main_store' }).lean();
-        if (existingDoc && existingDoc.content) {
-          existingContent = existingDoc.content;
+        const loaded = await loadStoreFromMongo();
+        if (loaded && loaded.data) {
+          existingContent = loaded.data;
         }
       } else {
         existingContent = loadLocalDb();
@@ -434,11 +512,33 @@ app.post('/api/data', async (req, res) => {
     saveLocalDb(data);
 
     if (mongoConnected) {
+      const rawJson = JSON.stringify(data);
+      const gzBuf = zlib.gzipSync(Buffer.from(rawJson, 'utf8'), { level: 6 });
+      // Verificar integridad del gzip antes de persistir en MongoDB
+      const verifyParsed = JSON.parse(zlib.gunzipSync(gzBuf).toString('utf8'));
+      if (!verifyParsed || !Array.isArray(verifyParsed.products)) {
+        throw new Error('Verificación de integridad Gzip fallida antes de guardar.');
+      }
+
       await DataModel.updateOne(
         { key: 'main_store' },
-        { $set: { content: data, updatedAt: new Date() } },
+        {
+          $set: {
+            payloadGz: gzBuf,
+            payloadEncoding: 'gzip-json-v1',
+            contentUpdatedAt: data.updatedAt,
+            updatedAt: new Date()
+          },
+          $unset: { content: '' }
+        },
         { upsert: true }
       );
+
+      memoryStoreCache = {
+        updatedAt: data.updatedAt,
+        data,
+        rawJson
+      };
     } else if (process.env.VERCEL) {
       return res.status(503).json({ error: 'Error de persistencia: No se pudo conectar a MongoDB Atlas en Vercel.' });
     }
