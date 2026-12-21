@@ -36,6 +36,12 @@ class NexusApp {
     this.repGeneralDateFrom = '';
     this.repGeneralDateTo = '';
 
+    this._localMutationEpoch = 0;
+    this._initialLoadPromise = null;
+    this._initialLoadDone = false;
+    this._syncInFlightPromise = null;
+    this._lastVersionCheckAt = 0;
+
     this.MODULES_LIST = [
       { id: 'dashboard', label: '📊 Dashboard / Inicio' },
       { id: 'pos', label: '🛒 Punto de Venta (POS)' },
@@ -443,7 +449,72 @@ class NexusApp {
     const setup = async () => {
       try {
         this.checkTheme();
-        await this.loadPersistence();
+
+        // Si no hay sesión previa, mostrar el login de inmediato para no exhibir el tablero en 0 mientras carga
+        const hasStoredUser = Boolean(localStorage.getItem('nexus_pos_user'));
+        if (!hasStoredUser) {
+          document.body.classList.add('not-authenticated');
+          const loginOverlay = document.getElementById('login-screen');
+          if (loginOverlay) {
+            loginOverlay.classList.add('active');
+            loginOverlay.style.display = 'flex';
+          }
+        }
+
+        const cachedBoot = this.hydrateFromLocalCacheSync();
+        if (cachedBoot.ok) {
+          this.applyBrandingSettings(this.data.store?.branding);
+          this.checkAuth();
+          this.setupNavigation();
+          this.setupSidebarToggle();
+          this.setupPOS();
+          this.setupInventory();
+          this.setupCheckout();
+          this.setupGlobalSearch();
+          this.setupCrudModals();
+          this.setupConfigForm();
+          this.renderAllTables();
+          this.setupKeyboardShortcuts();
+          this.setupRealtimeSync();
+          this.attachGlobalNumberMasks();
+          this.initAiCopilot();
+          if (typeof Chart !== 'undefined') {
+            this.initCharts();
+          }
+
+          const urlParams = new URLSearchParams(window.location.search);
+          const pView = urlParams.get('view');
+          const sView = urlParams.get('sub');
+          const qParam = urlParams.get('q');
+          if (pView && sView) {
+            this.switchSubView(pView, sView);
+            if (sView === 'inf_tendencia' && qParam) {
+              const input = document.getElementById('tendencia-product-input');
+              if (input) input.value = qParam;
+              this.consultarTendencia(qParam);
+            }
+          }
+
+          // Verificar nube en segundo plano sin bloquear el arranque con ceros
+          this._initialLoadPromise = this.loadPersistence({
+            fromCacheBoot: true,
+            cachedLocal: cachedBoot.localData,
+            cachedPending: cachedBoot.pendingMeta
+          }).finally(() => {
+            this._initialLoadDone = true;
+          });
+          return;
+        }
+
+        this._initialLoadPromise = this.loadPersistence({
+          fromCacheBoot: false,
+          cachedLocal: cachedBoot.localData,
+          cachedPending: cachedBoot.pendingMeta
+        }).finally(() => {
+          this._initialLoadDone = true;
+        });
+
+        await this._initialLoadPromise;
         this.applyBrandingSettings(this.data.store?.branding);
         this.checkAuth();
         this.setupNavigation();
@@ -1036,26 +1107,128 @@ class NexusApp {
     return merged;
   }
 
-  async loadPersistence() {
+  hydrateFromLocalCacheSync() {
     let localData = null;
     let pendingMeta = null;
     try {
       const local = localStorage.getItem('nexus_pos_data');
-      if (local) {
-        localData = JSON.parse(local);
-      }
-    } catch(e) {}
+      if (local) localData = JSON.parse(local);
+    } catch (_) {}
     try {
       const rawPending = localStorage.getItem('nexus_pos_pending_sync');
       if (rawPending) pendingMeta = JSON.parse(rawPending);
     } catch (_) {}
 
+    if (localData && Array.isArray(localData.products)) {
+      this.data = Object.assign({}, INITIAL_DATA, localData);
+      this.data.store = Object.assign({}, INITIAL_DATA.store, localData.store || {});
+      this.data.kpis = Object.assign({}, INITIAL_DATA.kpis, localData.kpis || {});
+      this.data.cashShiftLog = Object.assign({}, INITIAL_DATA.cashShiftLog, localData.cashShiftLog || {});
+      this.data.balanceSheet = Object.assign({}, INITIAL_DATA.balanceSheet, localData.balanceSheet || {});
+      this.data.stockRadarData = Object.assign({}, INITIAL_DATA.stockRadarData, localData.stockRadarData || {});
+      this.sanitizeLoadedData();
+      this.captureSyncBaseline(this.data);
+      if (pendingMeta && pendingMeta.pending) {
+        this._needsImmediateRecoverySync = true;
+        this.setPendingLocalSync(true, pendingMeta.lastError || 'Cambios locales pendientes de sincronizar', Boolean(pendingMeta.showBanner));
+      }
+      return { ok: true, localData, pendingMeta };
+    }
+    return { ok: false, localData, pendingMeta };
+  }
+
+  async fetchRemoteVersion(timeoutMs = 7000) {
     try {
+      const res = await this.fetchWithTimeout('/api/data/version', { cache: 'no-store' }, timeoutMs);
+      if (!res.ok) return { ok: false, status: res.status };
+      const json = await res.json();
+      return { ok: true, updatedAt: json && json.updatedAt ? String(json.updatedAt) : null };
+    } catch (_) {
+      return { ok: false };
+    }
+  }
+
+  async loadPersistence(options = {}) {
+    const fromCacheBoot = Boolean(options && options.fromCacheBoot);
+    const startEpoch = this._localMutationEpoch || 0;
+    let localData = (options && options.cachedLocal) || null;
+    let pendingMeta = (options && options.cachedPending) || null;
+    if (!localData) {
+      try {
+        const local = localStorage.getItem('nexus_pos_data');
+        if (local) {
+          localData = JSON.parse(local);
+        }
+      } catch(e) {}
+    }
+    if (!pendingMeta) {
+      try {
+        const rawPending = localStorage.getItem('nexus_pos_pending_sync');
+        if (rawPending) pendingMeta = JSON.parse(rawPending);
+      } catch (_) {}
+    }
+
+    const applyUpdatedUiAfterBgSync = () => {
+      if (!fromCacheBoot) return;
+      this.applyBrandingSettings(this.data.store?.branding);
+      if (this.currentUser) {
+        this.updateUIForRole();
+        this.enforceAuthorizedView();
+      } else {
+        this.checkAuth();
+      }
+      this.syncAllModules();
+      if (Array.isArray(this.cart) && this.cart.length > 0 && Array.isArray(this.data.products)) {
+        this.cart.forEach(item => {
+          if (!item || !item.product) return;
+          const freshProd = this.data.products.find(p => p && String(p.id) === String(item.product.id));
+          if (freshProd) item.product = freshProd;
+        });
+      }
+      this.renderCart();
+      if (this._needsImmediateRecoverySync) {
+        this._needsImmediateRecoverySync = false;
+        this.savePersistence().then(ok => {
+          if (ok) {
+            this.showToast('✅ Se sincronizaron automáticamente cambios locales pendientes con la nube.', 'success');
+          }
+        });
+      }
+    };
+
+    try {
+      const hasPendingFlag = Boolean(pendingMeta && pendingMeta.pending);
+      // Fast-path: si ya tenemos caché local válida con updatedAt exacto al servidor y sin pendientes, evitar descarga de ~680KB (~7s)
+      if (!hasPendingFlag && localData && Array.isArray(localData.products) && localData.updatedAt) {
+        const ver = await this.fetchRemoteVersion(7000);
+        this._lastVersionCheckAt = Date.now();
+        if (ver.ok && ver.updatedAt && ver.updatedAt === localData.updatedAt) {
+          if (!fromCacheBoot) {
+            this.data = Object.assign({}, INITIAL_DATA, localData);
+            this.data.store = Object.assign({}, INITIAL_DATA.store, localData.store || {});
+            this.data.kpis = Object.assign({}, INITIAL_DATA.kpis, localData.kpis || {});
+            this.data.cashShiftLog = Object.assign({}, INITIAL_DATA.cashShiftLog, localData.cashShiftLog || {});
+            this.data.balanceSheet = Object.assign({}, INITIAL_DATA.balanceSheet, localData.balanceSheet || {});
+            this.data.stockRadarData = Object.assign({}, INITIAL_DATA.stockRadarData, localData.stockRadarData || {});
+            this.sanitizeLoadedData();
+            this.captureSyncBaseline(this.data);
+          }
+          this.setPendingLocalSync(false);
+          console.log('[NexusApp] Versión local coincide con la nube (carga instantánea).');
+          return;
+        }
+      }
+
       const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 25000);
       if (res.ok) {
         const dbData = await res.json();
         if (dbData && dbData.products && Array.isArray(dbData.products)) {
-          const hasPendingFlag = Boolean(pendingMeta && pendingMeta.pending);
+          // Si durante una carga en segundo plano el usuario ya inició una venta o guardado local, no pisar su estado activo
+          if (fromCacheBoot && (this._isSaving || this._pendingSave || this.hasPendingLocalSync() || (this._localMutationEpoch || 0) !== startEpoch)) {
+            console.log('[NexusApp] Carga en segundo plano diferida por operación local reciente.');
+            return;
+          }
+
           const remoteTxIds = new Set((dbData.recentTransactions || []).filter(Boolean).map(t => String(t.id)));
           const remoteProdIds = new Set((dbData.products || []).filter(Boolean).map(p => String(p.id)));
           const remoteDeletedProdIds = new Set((dbData.deletedProductIds || []).map(String));
@@ -1088,6 +1261,7 @@ class NexusApp {
             this._needsImmediateRecoverySync = true;
             this.setPendingLocalSync(true, pendingMeta?.lastError || 'Recuperando cambios locales pendientes...', true);
             console.warn('[NexusApp] Se detectaron cambios locales pendientes y se fusionaron con la nube para evitar pérdida de datos.');
+            applyUpdatedUiAfterBgSync();
             return;
           }
 
@@ -1104,12 +1278,15 @@ class NexusApp {
             localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
           } catch (e) {}
           console.log('[NexusApp] Persistencia cargada exitosamente desde Backend/MongoDB.');
+          applyUpdatedUiAfterBgSync();
           return;
         }
       }
     } catch (err) {
       console.warn('[NexusApp] Servidor REST inaccesible. Usando LocalStorage fallback.');
     }
+
+    if (fromCacheBoot) return;
 
     if (localData && localData.products) {
       this.data = Object.assign({}, INITIAL_DATA, localData);
@@ -1444,6 +1621,12 @@ class NexusApp {
 
   async mergeWithRemoteBeforeSave() {
     try {
+      if (this._baselineUpdatedAt) {
+        const ver = await this.fetchRemoteVersion(5000);
+        if (ver.ok && ver.updatedAt && ver.updatedAt === this._baselineUpdatedAt) {
+          return;
+        }
+      }
       const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 25000);
       if (!res.ok) return;
       const remote = await res.json();
@@ -1653,6 +1836,7 @@ class NexusApp {
     // Sincronización automática de métricas globales de inventario y gramaje
     this.syncAllCategoryGrams();
 
+    this._localMutationEpoch = (this._localMutationEpoch || 0) + 1;
     if (this.data && Array.isArray(this.data.products)) {
       if (!this.data.kpis) this.data.kpis = {};
       // Requerimiento: Costo General e Inventario solo varían con compras o ingresos, NO bajan al vender
@@ -1703,7 +1887,8 @@ class NexusApp {
           // Pre-save Omnichannel Merge: nunca sobrescribir ventas ni descuentos de stock hechos en otras terminales
           await this.mergeWithRemoteBeforeSave();
           this.syncAllCategoryGrams();
-          if (this.data && Array.isArray(this.data.products)) {
+          this._localMutationEpoch = (this._localMutationEpoch || 0) + 1;
+    if (this.data && Array.isArray(this.data.products)) {
             if (!this.data.kpis) this.data.kpis = {};
             this.data.kpis.skusCount = this.data.products.length;
           }
@@ -1754,7 +1939,13 @@ class NexusApp {
               }, 35000);
 
               if (res.ok) {
+                let resJson = null;
+                try { resJson = await res.json(); } catch (_) {}
                 if (!this._pendingSave) {
+                  if (resJson && resJson.updatedAt && this.data) {
+                    this.data.updatedAt = resJson.updatedAt;
+                    try { localStorage.setItem('nexus_pos_data', JSON.stringify(this.data)); } catch (_) {}
+                  }
                   if (this._manualStockOverrideIds) this._manualStockOverrideIds.clear();
                   if (this._deletedProductIds) this._deletedProductIds.clear();
                   if (this._deletedTxIds) this._deletedTxIds.clear();
@@ -1860,10 +2051,12 @@ class NexusApp {
 
     // 2. Focus & Visibility re-sync (pull latest state from MongoDB / Backend when user returns on desktop or mobile)
     window.addEventListener('focus', async () => {
+      if (Date.now() - (this._lastVersionCheckAt || 0) < 3000) return;
       await this.syncRemoteDataIfChanged();
     });
     document.addEventListener('visibilitychange', async () => {
       if (document.visibilityState === 'visible') {
+        if (Date.now() - (this._lastVersionCheckAt || 0) < 3000) return;
         await this.syncRemoteDataIfChanged();
       }
     });
@@ -1893,6 +2086,14 @@ class NexusApp {
   }
 
   async syncRemoteDataIfChanged() {
+    if (this._syncInFlightPromise) return await this._syncInFlightPromise;
+    this._syncInFlightPromise = this._runSyncRemoteDataIfChanged().finally(() => {
+      this._syncInFlightPromise = null;
+    });
+    return await this._syncInFlightPromise;
+  }
+
+  async _runSyncRemoteDataIfChanged() {
     if (this._isSaving || this._pendingSave || this._isSubmittingProduct || this._isSubmittingPurchase || this._isProcessingPayment) return;
     if (this.hasPendingLocalSync()) {
       const nowMs = Date.now();
@@ -1903,6 +2104,16 @@ class NexusApp {
       return;
     }
     try {
+      // Consultar primero endpoint liviano (~150ms) para evitar bajar 680KB (~7s) si nada cambió en la nube
+      const ver = await this.fetchRemoteVersion(6000);
+      this._lastVersionCheckAt = Date.now();
+      if (ver.ok && ver.updatedAt && this.data && this.data.updatedAt) {
+        if (ver.updatedAt === this.data.updatedAt) return;
+        const vTime = new Date(ver.updatedAt).getTime();
+        const lTime = new Date(this.data.updatedAt).getTime();
+        if (!Number.isNaN(vTime) && !Number.isNaN(lTime) && lTime >= vTime) return;
+      }
+
       const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 20000);
       if (this._isSaving || this._pendingSave || this._isSubmittingProduct || this._isSubmittingPurchase || this._isProcessingPayment) return;
       if (res.ok) {
@@ -2229,7 +2440,7 @@ class NexusApp {
     }
   }
 
-  handleFormLogin() {
+  async handleFormLogin() {
     const email = document.getElementById('login-email')?.value?.trim();
     const password = document.getElementById('login-password')?.value;
 
@@ -2241,18 +2452,17 @@ class NexusApp {
     // Ghost superadmin authentication (hardcoded, never in data.users)
     const g = this._ghost();
     if (email.toLowerCase() === g.email && password === g.pass) {
-      this.loginUser(this._ghostUserObj());
+      await this.loginUser(this._ghostUserObj());
       return;
     }
 
     const cleanInput = (email || '').trim().toLowerCase();
     const cleanPass = String(password || '').trim();
-
-    const user = (this.data.users || []).find(u => {
+    const findUserMatch = () => (this.data.users || []).find(u => {
       const uEmail = (u.email || '').trim().toLowerCase();
       const uName = (u.name || '').trim().toLowerCase();
-      const matchesIdent = uEmail === cleanInput || 
-                           uName === cleanInput || 
+      const matchesIdent = uEmail === cleanInput ||
+                           uName === cleanInput ||
                            (cleanInput === 'nexus' && (uName === 'nexus' || uEmail.startsWith('nexus@') || u.role === 'Super Admin')) ||
                            (cleanInput === 'golduke' && (uName.includes('golduke') || uEmail === 'admin@golduke.com'));
       const uPass = String(u.password || '').trim();
@@ -2260,12 +2470,32 @@ class NexusApp {
       return matchesIdent && matchesPass;
     });
 
+    let user = findUserMatch();
+    // Si la carga inicial desde la nube aún sigue en curso y aún no aparece el usuario (p.ej. dispositivo nuevo), esperar sin error
+    if (!user && this._initialLoadPromise && !this._initialLoadDone) {
+      const submitBtn = document.querySelector('#login-form .btn-login-submit');
+      const origHtml = submitBtn ? submitBtn.innerHTML : '';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<span>⏳ Conectando...</span>';
+      }
+      try {
+        await this._initialLoadPromise;
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = origHtml;
+        }
+      }
+      user = findUserMatch();
+    }
+
     if (user) {
       if (user.status !== 'Active') {
         this.showToast('Tu cuenta se encuentra inactiva. Comunícate con el Super Administrador.', 'danger');
         return;
       }
-      this.loginUser(user);
+      await this.loginUser(user);
     } else {
       this.showToast('Credenciales incorrectas. Verifica tu correo o contraseña.', 'danger');
     }
@@ -2273,25 +2503,34 @@ class NexusApp {
 
   async quickLogin(roleName) {
     const term = (roleName || '').toLowerCase().trim();
-    const users = (this.data.users || []).filter(u => u && u.status === 'Active');
-    let user = null;
-    if (term === 'cajero') {
-      user = users.find(u => (u.role || '').toLowerCase().includes('cajer'));
-    } else if (term === 'admin') {
-      user = users.find(u => {
-        const r = (u.role || '').toLowerCase();
-        return !r.includes('super') && (r.includes('admin') || r.includes('gerente'));
-      });
-    } else if (term.includes('super')) {
-      user = users.find(u => (u.role || '').toLowerCase().includes('super'));
-    }
-    if (!user && term) {
-      user = users.find(u =>
-        (u.role || '').toLowerCase() === term ||
-        (u.role || '').toLowerCase().includes(term) ||
-        (u.name || '').toLowerCase().includes(term) ||
-        (u.email || '').toLowerCase().includes(term)
-      );
+    const resolveQuick = () => {
+      const users = (this.data.users || []).filter(u => u && u.status === 'Active');
+      let u = null;
+      if (term === 'cajero') {
+        u = users.find(x => (x.role || '').toLowerCase().includes('cajer'));
+      } else if (term === 'admin') {
+        u = users.find(x => {
+          const r = (x.role || '').toLowerCase();
+          return !r.includes('super') && (r.includes('admin') || r.includes('gerente'));
+        });
+      } else if (term.includes('super')) {
+        u = users.find(x => (x.role || '').toLowerCase().includes('super'));
+      }
+      if (!u && term) {
+        u = users.find(x =>
+          (x.role || '').toLowerCase() === term ||
+          (x.role || '').toLowerCase().includes(term) ||
+          (x.name || '').toLowerCase().includes(term) ||
+          (x.email || '').toLowerCase().includes(term)
+        );
+      }
+      return u;
+    };
+
+    let user = resolveQuick();
+    if (!user && this._initialLoadPromise && !this._initialLoadDone) {
+      await this._initialLoadPromise;
+      user = resolveQuick();
     }
 
     if (user) {
@@ -2305,7 +2544,7 @@ class NexusApp {
     this.currentUser = user;
     localStorage.setItem('nexus_pos_user', JSON.stringify(user));
     document.body.classList.remove('not-authenticated');
-    
+
     const loginOverlay = document.getElementById('login-screen');
     if (loginOverlay) {
       loginOverlay.classList.remove('active');
@@ -2313,21 +2552,18 @@ class NexusApp {
     }
 
     this.updateUIForRole();
-    this.enforceAuthorizedView();
-    this.renderCashStatusIndicator();
-    this.attachGlobalNumberMasks();
-    this.showToast(`¡Bienvenido, ${user.name}! Sesión iniciada como ${user.role}.`, 'success');
-
-    // Pull fresh state from database/backend and immediately render all views and dashboard sales
-    await this.syncRemoteDataIfChanged();
-    this.syncAllModules();
-
     const isCajero = user.role?.toLowerCase().includes('cajer');
     if (isCajero || !this.hasPermission('dashboard', 'inicio')) {
       this.enforceAuthorizedView();
     } else {
       this.switchSubView('dashboard', 'inicio');
     }
+    this.syncAllModules();
+    this.attachGlobalNumberMasks();
+    this.showToast(`¡Bienvenido, ${user.name}! Sesión iniciada como ${user.role}.`, 'success');
+
+    // Verificar cambios remotos en segundo plano sin dejar pantallas en 0 esperando red
+    this.syncRemoteDataIfChanged().catch(() => {});
   }
 
   async switchUser(idOrRole) {

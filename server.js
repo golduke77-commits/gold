@@ -183,15 +183,63 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// GET /api/data - Fetch complete store state
-app.get('/api/data', async (req, res) => {
+// GET /api/data/version - Lightweight version check (avoids transferring ~680KB payload when unchanged)
+app.get('/api/data/version', async (req, res) => {
   try {
     if (!mongoConnected) {
       await ensureDbConnected();
     }
     if (mongoConnected) {
+      const doc = await DataModel.findOne(
+        { key: 'main_store' },
+        { key: 1, updatedAt: 1, 'content.updatedAt': 1 }
+      ).lean();
+      const contentUpdatedAt = doc && doc.content ? doc.content.updatedAt : null;
+      const docUpdatedAt = doc && doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null;
+      res.set('Cache-Control', 'no-store');
+      return res.json({
+        updatedAt: contentUpdatedAt || docUpdatedAt || null,
+        serverTime: new Date().toISOString()
+      });
+    }
+    if (!mongoConnected && process.env.VERCEL) {
+      return res.status(503).json({
+        error: 'No se pudo conectar temporalmente a MongoDB Atlas en Vercel.',
+        lastMongoError
+      });
+    }
+    const localData = loadLocalDb();
+    res.set('Cache-Control', 'no-store');
+    return res.json({
+      updatedAt: (localData && localData.updatedAt) ? localData.updatedAt : null,
+      serverTime: new Date().toISOString()
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/data - Fetch complete store state (or metadata only if ?metaOnly=1)
+app.get('/api/data', async (req, res) => {
+  try {
+    if (!mongoConnected) {
+      await ensureDbConnected();
+    }
+    const metaOnly = req.query && (req.query.metaOnly === '1' || req.query.metaOnly === 'true');
+    if (mongoConnected) {
+      if (metaOnly) {
+        const metaDoc = await DataModel.findOne(
+          { key: 'main_store' },
+          { key: 1, updatedAt: 1, 'content.updatedAt': 1 }
+        ).lean();
+        res.set('Cache-Control', 'no-store');
+        return res.json({
+          updatedAt: metaDoc?.content?.updatedAt || (metaDoc?.updatedAt ? new Date(metaDoc.updatedAt).toISOString() : null)
+        });
+      }
       const doc = await DataModel.findOne({ key: 'main_store' }).lean();
       if (doc && doc.content) {
+        res.set('Cache-Control', 'no-store');
         return res.json(doc.content);
       }
     }
@@ -203,7 +251,8 @@ app.get('/api/data', async (req, res) => {
     }
     const localData = loadLocalDb();
     if (localData) {
-      return res.json(localData);
+      res.set('Cache-Control', 'no-store');
+      return res.json(metaOnly ? { updatedAt: localData.updatedAt || null } : localData);
     }
     return res.json({ status: 'empty' });
   } catch (err) {
@@ -394,7 +443,7 @@ app.post('/api/data', async (req, res) => {
       return res.status(503).json({ error: 'Error de persistencia: No se pudo conectar a MongoDB Atlas en Vercel.' });
     }
 
-    res.json({ success: true, mode: mongoConnected ? 'MongoDB' : 'Local JSON', timestamp: new Date() });
+    res.json({ success: true, mode: mongoConnected ? 'MongoDB' : 'Local JSON', updatedAt: data.updatedAt, timestamp: new Date() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
