@@ -41,6 +41,9 @@ class NexusApp {
     this._initialLoadDone = false;
     this._syncInFlightPromise = null;
     this._lastVersionCheckAt = 0;
+    this._posRenderLimit = 60;
+    this._posSearchTimer = null;
+    this._lastPosFilterKey = null;
 
     this.MODULES_LIST = [
       { id: 'dashboard', label: '📊 Dashboard / Inicio' },
@@ -1614,13 +1617,13 @@ class NexusApp {
       if (this._baselineUpdatedAt) {
         const ver = await this.fetchRemoteVersion(5000);
         if (ver.ok && ver.updatedAt && ver.updatedAt === this._baselineUpdatedAt) {
-          return;
+          return false;
         }
       }
       const res = await this.fetchWithTimeout('/api/data', { cache: 'no-store' }, 25000);
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const remote = await res.json();
-      if (!remote || !Array.isArray(remote.products)) return;
+      if (!remote || !Array.isArray(remote.products)) return false;
 
       const remoteProdMap = new Map(remote.products.filter(Boolean).map(p => [String(p.id), p]));
       const remoteDeletedIds = new Set(Array.isArray(remote.deletedProductIds) ? remote.deletedProductIds.map(String) : []);
@@ -1815,8 +1818,10 @@ class NexusApp {
           }
         }
       }
+      return true;
     } catch (err) {
       console.warn('[NexusApp] Advertencia en pre-merge remoto:', err);
+      return false;
     }
   }
 
@@ -1875,18 +1880,20 @@ class NexusApp {
           this._pendingSave = false;
 
           // Pre-save Omnichannel Merge: nunca sobrescribir ventas ni descuentos de stock hechos en otras terminales
-          await this.mergeWithRemoteBeforeSave();
+          const didMergeRemote = await this.mergeWithRemoteBeforeSave();
           this.syncAllCategoryGrams();
           this._localMutationEpoch = (this._localMutationEpoch || 0) + 1;
-    if (this.data && Array.isArray(this.data.products)) {
+          if (this.data && Array.isArray(this.data.products)) {
             if (!this.data.kpis) this.data.kpis = {};
             this.data.kpis.skusCount = this.data.products.length;
           }
           this.data.updatedAt = new Date().toISOString();
 
-          try {
-            localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
-          } catch (_) {}
+          if (didMergeRemote) {
+            try {
+              localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
+            } catch (_) {}
+          }
 
           const userRole = this.currentUser?.role || 'Super Admin';
           const userId = this.currentUser?.id || 'USR-001';
@@ -26180,6 +26187,16 @@ class NexusApp {
         </div>
       `;
     }).join('');
+
+    const showMoreHtml = filtered.length > visibleProducts.length
+      ? `<div style="grid-column:1/-1; display:flex; justify-content:center; padding:0.75rem 0 0.25rem;">
+          <button type="button" class="btn btn-secondary" onclick="app.showMorePOSProducts()" style="padding:0.6rem 1.4rem; font-weight:700;">
+            Mostrar más productos (${visibleProducts.length} de ${filtered.length})
+          </button>
+        </div>`
+      : '';
+
+    grid.innerHTML = cardsHtml + showMoreHtml;
   }
 
   exportRadarStockExcel() {
@@ -26843,17 +26860,24 @@ class NexusApp {
 
     const searchInput = document.getElementById('pos-product-search');
     if (searchInput) {
-      searchInput.addEventListener('input', () => this.renderPOSProducts());
+      searchInput.addEventListener('input', () => {
+        this._posRenderLimit = 60;
+        clearTimeout(this._posSearchTimer);
+        this._posSearchTimer = setTimeout(() => this.renderPOSProducts(), 120);
+      });
 
       // Barcode scanner / Enter key quick-add support
       searchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
+          clearTimeout(this._posSearchTimer);
           searchInput.value = '';
+          this._posRenderLimit = 60;
           this.renderPOSProducts();
           return;
         }
 
         if (e.key === 'Enter') {
+          clearTimeout(this._posSearchTimer);
           e.preventDefault();
           const term = searchInput.value.trim();
           if (!term) return;
@@ -27045,10 +27069,21 @@ class NexusApp {
     return this.renderPOSProducts();
   }
 
+  showMorePOSProducts() {
+    this._posRenderLimit = (this._posRenderLimit || 60) + 60;
+    this.renderPOSProducts();
+  }
+
   renderPOSProducts() {
     const grid = document.getElementById('pos-products-grid');
     const searchVal = (document.getElementById('pos-product-search')?.value || '').trim();
     if (!grid) return;
+
+    const filterKey = `${this.selectedCategory || 'all'}|${searchVal}`;
+    if (this._lastPosFilterKey !== filterKey) {
+      this._posRenderLimit = 60;
+      this._lastPosFilterKey = filterKey;
+    }
 
     const filtered = (this.data.products || []).filter(p => {
       const matchCat = searchVal !== '' || this.selectedCategory === 'all' || p.category === this.selectedCategory;
@@ -27067,7 +27102,10 @@ class NexusApp {
       return;
     }
 
-    grid.innerHTML = filtered.map(p => {
+    const limit = this._posRenderLimit || 60;
+    const visibleProducts = filtered.slice(0, limit);
+
+    const cardsHtml = visibleProducts.map(p => {
       const isPesaje = (p.measureType || 'Pesaje') === 'Pesaje';
       const unit = isPesaje ? (p.weightUnit || 'g') : 'u.';
       const unitLabel = isPesaje ? `/ ${unit}` : '';
@@ -27125,6 +27163,16 @@ class NexusApp {
         </div>
       `;
     }).join('');
+
+    const showMoreHtml = filtered.length > visibleProducts.length
+      ? `<div style="grid-column:1/-1; display:flex; justify-content:center; padding:0.75rem 0 0.25rem;">
+          <button type="button" class="btn btn-secondary" onclick="app.showMorePOSProducts()" style="padding:0.6rem 1.4rem; font-weight:700;">
+            Mostrar más productos (${visibleProducts.length} de ${filtered.length})
+          </button>
+        </div>`
+      : '';
+
+    grid.innerHTML = cardsHtml + showMoreHtml;
   }
 
   getCartItemPrice(item) {
