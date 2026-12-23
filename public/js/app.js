@@ -1168,6 +1168,15 @@ class NexusApp {
           this.logout('Tu sesión fue cerrada desde otro dispositivo por el Administrador.');
           return;
         }
+        const myAccount = !this._isGhost(this.currentUser) ? this.resolveLiveUser(this.currentUser) : null;
+        if (myAccount && myAccount.status !== 'Active') {
+          this.logout('Tu cuenta ha sido desactivada por el Administrador.');
+          return;
+        }
+        if (myAccount) {
+          this.currentUser = myAccount;
+          this.refreshStoredAuthUser(myAccount);
+        }
         this.updateUIForRole();
         this.enforceAuthorizedView();
       } else {
@@ -2011,6 +2020,13 @@ class NexusApp {
   setupRealtimeSync() {
     // 1. Cross-Tab Live Sync via LocalStorage storage events
     window.addEventListener('storage', async (e) => {
+      if (e.key === 'nexus_pos_user' && !e.newValue && this.currentUser) {
+        const hasTabSession = typeof sessionStorage !== 'undefined' && Boolean(sessionStorage.getItem('nexus_pos_user'));
+        if (!hasTabSession) {
+          this.logout('Sesión cerrada desde otra pestaña.');
+        }
+        return;
+      }
       if (e.key === 'nexus_pos_pending_sync') {
         let isPending = false;
         let errMsg = '';
@@ -2033,6 +2049,10 @@ class NexusApp {
             this.data = Object.assign({}, INITIAL_DATA, parsed);
             this.sanitizeLoadedData();
             this.captureSyncBaseline(this.data);
+            if (this.currentUser && !this.isStoredSessionEpochValid()) {
+              this.logout('Tu sesión fue cerrada por el Administrador.');
+              return;
+            }
             this.renderAllTables();
             this.renderDashboardMetrics();
             this.renderPOSProducts();
@@ -2716,6 +2736,10 @@ class NexusApp {
   logout(customMsg = 'Sesión cerrada correctamente') {
     this.currentUser = null;
     this.clearAuthSession();
+    const pwdInput = document.getElementById('login-password');
+    if (pwdInput) pwdInput.value = '';
+    const rememberEl = document.getElementById('login-remember');
+    if (rememberEl) rememberEl.checked = false;
     document.body.classList.add('not-authenticated');
     const loginOverlay = document.getElementById('login-screen');
     if (loginOverlay) {
