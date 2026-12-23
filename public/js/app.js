@@ -483,8 +483,8 @@ class NexusApp {
       try {
         this.checkTheme();
 
-        // Si no hay sesión previa, mostrar el login de inmediato para no exhibir el tablero en 0 mientras carga
-        const hasStoredUser = Boolean(localStorage.getItem('nexus_pos_user'));
+        // Si no hay sesión previa válida, mostrar el login de inmediato para no exhibir el tablero en 0 mientras carga
+        const hasStoredUser = Boolean(this.getStoredAuthSession());
         if (!hasStoredUser) {
           document.body.classList.add('not-authenticated');
           const loginOverlay = document.getElementById('login-screen');
@@ -609,7 +609,7 @@ class NexusApp {
       const me = this.data.users.find(u => u.email?.toLowerCase() === this.currentUser.email?.toLowerCase());
       if (me && this.currentUser.id !== me.id) {
         this.currentUser.id = me.id;
-        try { localStorage.setItem('nexus_pos_user', JSON.stringify(this.currentUser)); } catch (e) {}
+        this.refreshStoredAuthUser(this.currentUser);
       }
     }
   }
@@ -1164,6 +1164,10 @@ class NexusApp {
       if (!fromCacheBoot) return;
       this.applyBrandingSettings(this.data.store?.branding);
       if (this.currentUser) {
+        if (!this.isStoredSessionEpochValid()) {
+          this.logout('Tu sesión fue cerrada desde otro dispositivo por el Administrador.');
+          return;
+        }
         this.updateUIForRole();
         this.enforceAuthorizedView();
       } else {
@@ -2145,7 +2149,8 @@ class NexusApp {
             const poCount = d.purchases?.length || 0;
             const expCount = d.expenses?.length || 0;
             const storeName = d.store?.name || '';
-            return `${pFp};${cFp};${sFp};${uFp};${prfFp};${cashFp};${txCount};${poCount};${expCount};${storeName}`;
+            const sessionEpoch = Number(d.store?.sessionEpoch) || 1;
+            return `${pFp};${cFp};${sFp};${uFp};${prfFp};${cashFp};${txCount};${poCount};${expCount};${storeName};${sessionEpoch}`;
           };
 
           const localFp = buildFingerprint(this.data);
@@ -2166,8 +2171,12 @@ class NexusApp {
               localStorage.setItem('nexus_pos_data', JSON.stringify(this.data));
             } catch (_) {}
 
-            // Immediate logout if user account was deactivated by Admin on another terminal
+            // Immediate logout if user account was deactivated or global sessionEpoch was rotated by Admin
             if (this.currentUser) {
+              if (!this.isStoredSessionEpochValid()) {
+                this.logout('Tu sesión fue cerrada por el Administrador.');
+                return;
+              }
               const myAccount = (this.data.users || []).find(u => u.id === this.currentUser.id);
               if (myAccount && myAccount.status !== 'Active') {
                 this.logout();
@@ -2177,7 +2186,7 @@ class NexusApp {
               // Refresh user role and customPermissions in current session if updated
               if (myAccount) {
                 this.currentUser = myAccount;
-                localStorage.setItem('nexus_pos_user', JSON.stringify(this.currentUser));
+                this.refreshStoredAuthUser(this.currentUser);
               }
               this.updateUIForRole();
               this.enforceAuthorizedView();
@@ -2354,12 +2363,137 @@ class NexusApp {
     return { id: g.id, name: g.name, email: g.email, role: g.role, status: g.status, lastLogin: new Date().toLocaleString('es-CO') };
   }
 
-  checkAuth() {
-    const stored = localStorage.getItem('nexus_pos_user');
-    const loginOverlay = document.getElementById('login-screen');
-    if (stored) {
+  _readRawAuthRecord() {
+    const storages = [
+      { store: typeof sessionStorage !== 'undefined' ? sessionStorage : null, isPersistent: false },
+      { store: typeof localStorage !== 'undefined' ? localStorage : null, isPersistent: true }
+    ];
+    for (const entry of storages) {
+      if (!entry.store) continue;
       try {
-        const parsed = JSON.parse(stored);
+        const raw = entry.store.getItem('nexus_pos_user');
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') {
+          entry.store.removeItem('nexus_pos_user');
+          continue;
+        }
+        // Exigir expiresAt válido: invalida sesiones legadas permanentes sin vencimiento
+        const expiresAt = Number(parsed.expiresAt || 0);
+        if (!expiresAt || Date.now() > expiresAt) {
+          entry.store.removeItem('nexus_pos_user');
+          continue;
+        }
+        const user = parsed.user && typeof parsed.user === 'object' ? parsed.user : null;
+        if (!user) {
+          entry.store.removeItem('nexus_pos_user');
+          continue;
+        }
+        return {
+          user,
+          expiresAt,
+          remember: Boolean(parsed.remember),
+          sessionEpoch: Number(parsed.sessionEpoch) || 1,
+          isPersistent: entry.isPersistent
+        };
+      } catch (_) {
+        try { entry.store.removeItem('nexus_pos_user'); } catch (__) {}
+      }
+    }
+    return null;
+  }
+
+  getStoredAuthSession() {
+    const rec = this._readRawAuthRecord();
+    if (!rec) return null;
+    const storeEpoch = Number(this.data?.store?.sessionEpoch) || 0;
+    if (storeEpoch > 0 && rec.sessionEpoch !== storeEpoch) {
+      this.clearAuthSession();
+      return null;
+    }
+    return rec.user;
+  }
+
+  isStoredSessionEpochValid() {
+    if (!this.currentUser) return false;
+    const rec = this._readRawAuthRecord();
+    if (!rec) return false;
+    const storeEpoch = Number(this.data?.store?.sessionEpoch) || 0;
+    if (storeEpoch > 0 && rec.sessionEpoch !== storeEpoch) return false;
+    return true;
+  }
+
+  saveAuthSession(user, remember = false) {
+    this.clearAuthSession();
+    const epoch = Number(this.data?.store?.sessionEpoch) || 1;
+    const ttlMs = remember ? (12 * 60 * 60 * 1000) : (24 * 60 * 60 * 1000);
+    const payload = {
+      user,
+      remember: Boolean(remember),
+      expiresAt: Date.now() + ttlMs,
+      sessionEpoch: epoch
+    };
+    const serialized = JSON.stringify(payload);
+    try {
+      if (remember && typeof localStorage !== 'undefined') {
+        localStorage.setItem('nexus_pos_user', serialized);
+      } else if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('nexus_pos_user', serialized);
+      }
+    } catch (_) {}
+  }
+
+  refreshStoredAuthUser(user) {
+    if (!user) return;
+    const rec = this._readRawAuthRecord();
+    const epoch = Number(this.data?.store?.sessionEpoch) || (rec ? rec.sessionEpoch : 1) || 1;
+    if (!rec) {
+      this.saveAuthSession(user, false);
+      return;
+    }
+    const payload = {
+      user,
+      remember: rec.remember,
+      expiresAt: rec.expiresAt,
+      sessionEpoch: epoch
+    };
+    const serialized = JSON.stringify(payload);
+    try {
+      if (rec.isPersistent && typeof localStorage !== 'undefined') {
+        localStorage.setItem('nexus_pos_user', serialized);
+      } else if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('nexus_pos_user', serialized);
+      }
+    } catch (_) {}
+  }
+
+  clearAuthSession() {
+    try { if (typeof localStorage !== 'undefined') localStorage.removeItem('nexus_pos_user'); } catch (_) {}
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('nexus_pos_user'); } catch (_) {}
+  }
+
+  async revokeAllSessions() {
+    if (!this.isAdminUser()) {
+      this.showToast('Solo un Administrador puede cerrar las sesiones de otros dispositivos.', 'warning');
+      return;
+    }
+    if (!confirm('¿Cerrar la sesión en todos los demás equipos y celulares conectados? Tendrán que ingresar su usuario y contraseña nuevamente.')) {
+      return;
+    }
+    if (!this.data.store) this.data.store = {};
+    this.data.store.sessionEpoch = (Number(this.data.store.sessionEpoch) || 1) + 1;
+    if (this.currentUser) {
+      this.refreshStoredAuthUser(this.currentUser);
+    }
+    await this.savePersistence();
+    this.showToast('🔒 Todas las demás sesiones activas han sido cerradas.', 'success');
+  }
+
+  checkAuth() {
+    const parsed = this.getStoredAuthSession();
+    const loginOverlay = document.getElementById('login-screen');
+    if (parsed) {
+      try {
         // Ghost superadmin session restore (never touches data.users)
         if (this._isGhost(parsed)) {
           this.currentUser = this._ghostUserObj();
@@ -2376,7 +2510,7 @@ class NexusApp {
         const user = this.resolveLiveUser(parsed);
         if (user) {
           if (user.status !== 'Active') {
-            localStorage.removeItem('nexus_pos_user');
+            this.clearAuthSession();
             this.currentUser = null;
             document.body.classList.add('not-authenticated');
             if (loginOverlay) {
@@ -2543,7 +2677,9 @@ class NexusApp {
 
   async loginUser(user) {
     this.currentUser = user;
-    localStorage.setItem('nexus_pos_user', JSON.stringify(user));
+    const rememberEl = document.getElementById('login-remember');
+    const remember = Boolean(rememberEl && rememberEl.checked);
+    this.saveAuthSession(user, remember);
     document.body.classList.remove('not-authenticated');
 
     const loginOverlay = document.getElementById('login-screen');
@@ -2577,16 +2713,16 @@ class NexusApp {
     return null;
   }
 
-  logout() {
+  logout(customMsg = 'Sesión cerrada correctamente') {
     this.currentUser = null;
-    localStorage.removeItem('nexus_pos_user');
+    this.clearAuthSession();
     document.body.classList.add('not-authenticated');
     const loginOverlay = document.getElementById('login-screen');
     if (loginOverlay) {
       loginOverlay.classList.add('active');
       loginOverlay.style.display = 'flex';
     }
-    this.showToast('Sesión cerrada correctamente', 'info');
+    this.showToast(customMsg || 'Sesión cerrada correctamente', 'info');
   }
 
   resolveLiveUser(sessionUser = this.currentUser) {
@@ -2946,7 +3082,7 @@ class NexusApp {
       const freshUser = this.resolveLiveUser(this.currentUser);
       if (freshUser && freshUser !== this.currentUser) {
         this.currentUser = freshUser;
-        try { localStorage.setItem('nexus_pos_user', JSON.stringify(freshUser)); } catch (e) {}
+        this.refreshStoredAuthUser(freshUser);
       }
     }
 
@@ -3372,7 +3508,7 @@ class NexusApp {
 
           if (this.currentUser && this.currentUser.id === u.id) {
             this.currentUser = u;
-            localStorage.setItem('nexus_pos_user', JSON.stringify(u));
+            this.refreshStoredAuthUser(u);
             this.updateUIForRole();
           }
 
