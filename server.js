@@ -407,7 +407,7 @@ app.post('/api/data', async (req, res) => {
           ...prevDeletedList.filter(id => !existingProdIds.has(id))
         ]);
 
-        data.deletedProductIds = Array.from(effectiveDeletedProdSet).slice(-200);
+        data.deletedProductIds = Array.from(effectiveDeletedProdSet).slice(-5000);
 
         // 1. Strip any product that was already deleted in another tab/session
         const seenProdIds = new Set();

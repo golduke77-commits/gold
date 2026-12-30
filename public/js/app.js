@@ -959,7 +959,7 @@ class NexusApp {
       ...(Array.isArray(merged.deletedProductIds) ? merged.deletedProductIds.map(String) : []),
       ...(Array.isArray(localData?.deletedProductIds) ? localData.deletedProductIds.map(String) : [])
     ]);
-    merged.deletedProductIds = Array.from(remoteDeletedIds).slice(-200);
+    merged.deletedProductIds = Array.from(remoteDeletedIds).slice(-5000);
     merged.products = merged.products.filter(p => p && p.id && !remoteDeletedIds.has(String(p.id)));
 
     const remoteTxIds = new Set(merged.recentTransactions.filter(Boolean).map(t => String(t.id)));
@@ -1646,7 +1646,7 @@ class NexusApp {
       if (this._deletedProductIds) {
         this._deletedProductIds.forEach(id => remoteDeletedIds.add(String(id)));
       }
-      this.data.deletedProductIds = Array.from(remoteDeletedIds).slice(-200);
+      this.data.deletedProductIds = Array.from(remoteDeletedIds).slice(-5000);
 
       // Remove any product locally that was deleted on another terminal
       if (remoteDeletedIds.size > 0 && Array.isArray(this.data.products)) {
@@ -13057,8 +13057,8 @@ class NexusApp {
     if (!Array.isArray(this.data.deletedProductIds)) this.data.deletedProductIds = [];
     if (!this.data.deletedProductIds.includes(delIdStr)) {
       this.data.deletedProductIds.push(delIdStr);
-      if (this.data.deletedProductIds.length > 200) {
-        this.data.deletedProductIds = this.data.deletedProductIds.slice(-200);
+      if (this.data.deletedProductIds.length > 5000) {
+        this.data.deletedProductIds = this.data.deletedProductIds.slice(-5000);
       }
     }
     this.data.products = this.data.products.filter(item => item.id !== id);
